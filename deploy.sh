@@ -13,5 +13,5 @@ if ! git diff --cached --quiet; then git commit -m "发布商品图标注 Mac $t
 test "$(git rev-parse HEAD)" != "$(git rev-parse origin/candidate)"
 git push -u origin "$branch"
 gh pr create --base candidate --head "$branch" --title "商品图标注 Mac $tag" --body "## Why
-发布商品图标注 Mac $tag，保留旧版数据和自动升级路径。
+发布商品图标注 Mac ${tag}，保留旧版数据和自动升级路径。
 请独立核验基线和当前提交，并在本 PR 留下验收结论。"
