@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+umask 077
+root="${PRODUCT_IMAGE_DATA:?}/runtime"
+mkdir -p "$root"
+node="$root/5d9d3872911e2340a43b707962e68143de8a4e8d54628845c0c4f2de1fb7cd5c"
+if [ ! -x "$node" ]; then
+  tmp=$(mktemp "$root/node.XXXXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  /usr/bin/gzip -dc "$(dirname "$0")/node.gz" > "$tmp"
+  hash=$(/usr/bin/shasum -a 256 < "$tmp")
+  test "${hash%% *}" = 5d9d3872911e2340a43b707962e68143de8a4e8d54628845c0c4f2de1fb7cd5c
+  chmod 700 "$tmp"
+  mv -f "$tmp" "$node"
+fi
+exec "$node" "$@"

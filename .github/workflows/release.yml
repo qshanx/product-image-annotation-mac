@@ -1,0 +1,42 @@
+name: Mac release
+on:
+  push:
+    branches: [candidate]
+concurrency: mac-release
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          bash -n Install-Mac.command
+          python3 gate.py
+          python3 smoke.py
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 gate.py)
+          git merge-base --is-ancestor origin/main "$GITHUB_SHA"
+          test "$(git rev-parse origin/candidate)" = "$GITHUB_SHA"
+          zip -X Install-Mac.command.zip Install-Mac.command
+          sha256sum Install-Mac.command.zip > SHA256SUMS
+          git push --atomic origin "$GITHUB_SHA:refs/heads/main" "$GITHUB_SHA:refs/tags/$tag"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "商品图标注 Mac $tag" --notes "Apple Silicon Mac。下载 ZIP 并解压，在终端运行 bash ~/Downloads/Install-Mac.command。已有 Git 版用户重新打开 Codex 即可检查更新。" Install-Mac.command.zip SHA256SUMS
+          fi
