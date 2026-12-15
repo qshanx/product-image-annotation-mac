@@ -1,23 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-test "$(git branch --show-current)" = candidate
+branch=$(git branch --show-current)
+case "$branch" in main|candidate|'') echo '请使用独立工作分支'; exit 1;; esac
 git fetch origin --tags
-git merge-base --is-ancestor origin/main HEAD
-git add -f -- .agents/plugins/marketplace.json plugins/product-image-annotation .github/workflows/release.yml Install-Mac.command README.md gate.py smoke.py deploy.sh
+git merge-base --is-ancestor origin/candidate HEAD
+git diff --exit-code
+test -z "$(git ls-files --others --exclude-standard)"
 tag=$(python3 gate.py)
 python3 smoke.py
-git commit -m "发布商品图标注 Mac $tag"
-sha=$(git rev-parse HEAD)
-git push origin candidate
-for i in {1..30}; do
- run=$(gh run list --commit "$sha" --branch candidate --json databaseId --jq '.[0].databaseId // empty')
- if [ -n "$run" ]; then
-  gh run watch "$run" --exit-status
-  test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$sha"
-  gh release view "$tag" --json url --jq .url
-  exit 0
- fi
- sleep 3
-done
-exit 1
+if ! git diff --cached --quiet; then git commit -m "发布商品图标注 Mac $tag"; fi
+test "$(git rev-parse HEAD)" != "$(git rev-parse origin/candidate)"
+git push -u origin "$branch"
+gh pr create --base candidate --head "$branch" --title "商品图标注 Mac $tag" --body "## Why
+发布商品图标注 Mac ${tag}，保留旧版数据和自动升级路径。
+请独立核验基线和当前提交，并在本 PR 留下验收结论。"
