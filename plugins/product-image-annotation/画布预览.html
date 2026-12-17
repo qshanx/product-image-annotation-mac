@@ -320,6 +320,8 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 .top #canvasVersion{padding:0;gap:2px;min-width:0;border:0}
 #canvasVersion[data-update]::after{content:"↑";font-size:16px;color:var(--accent);background:var(--active);border-radius:50%;width:24px;line-height:24px}
 #canvasVersion[data-update]:hover::after{background:var(--accent);color:var(--on-accent)}
+#updateResult:not(:empty){position:fixed;z-index:4;top:60px;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 24px);padding:8px 14px;border-radius:12px;background:var(--accent);color:var(--on-accent);font-size:13px;pointer-events:none}
+@media(max-width:599px){#updateResult:not(:empty){top:96px}}
 #versionPanel{position:fixed;inset:49px auto auto 8px;margin:0;width:min(290px,100vw - 16px);padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--paper);color:var(--ink);box-shadow:0 6px 24px #17251e21}
 #versionPanel p{font-size:13px;margin:6px 0;line-height:1.5}
 #versionPanel button{margin-top:6px;font-size:13px;color:var(--accent);background:var(--active)}
@@ -518,6 +520,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   <button id="sourcePath" type="button">查看原件路径</button>
 </div>
 <main>
+  <div id="updateResult" role="status" aria-atomic="true"></div>
   <p id="notice" class="notice" role="status" hidden></p>
   <input type="file" id="upload" accept="image/png,image/jpeg,image/webp" hidden>
   <input type="file" id="referenceUpload" multiple accept="image/png,image/jpeg,image/webp" hidden>
