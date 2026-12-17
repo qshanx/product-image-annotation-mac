@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.24';
+  const version = '0.4.25';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -117,7 +117,12 @@
 
   async function acknowledge(token) {
     try {
-      await callTool('product_image_canvas_update', {action:'commit',token});
+      const count = view === 'editor' ? annotations.length : 0;
+      const result = await callTool('product_image_canvas_update', {action:'commit',token});
+      if (result.structuredContent?.version !== version) throw Error('画布版本未确认');
+      const status = $('updateResult');
+      status.textContent = '已更新至 v' + version + (count ? ' · 已保留 ' + count + ' 处批注' : '');
+      setTimeout(() => { status.textContent = ''; }, 4000);
       void checkLocalVersion();
     } catch {
       notice('本页已切换，重新打开时请核对版本。');
