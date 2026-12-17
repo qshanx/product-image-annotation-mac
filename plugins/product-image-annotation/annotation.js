@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.22';
+  const version = '0.4.24';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -14,6 +14,149 @@
   const setupUpdate = $('setupUpdate');
   const setupResult = $('setupResult');
   const setupText = $('setupText');
+  // The MCP frame and its host handshake survive the swap. The old DOM stays
+  // available until the new script has synchronously mounted the same edit.
+  let targetVersion, switching = false, importing = 0;
+  const lifecycle = new AbortController();
+  const observers = [];
+  const handoff = document.currentScript?.handoff;
+  function listen(target, event, callback) {
+    target.addEventListener(event, e => {
+      if (!switching || event === 'message') callback(e);
+    }, {signal:lifecycle.signal});
+  }
+  function observe(element, callback) {
+    const observer = new ResizeObserver(callback);
+    observers.push(observer);
+    observer.observe(element);
+  }
+  function dispose() {
+    lifecycle.abort();
+    for (const observer of observers) observer.disconnect();
+    clearTimeout(versionTimer);
+    clearTimeout(saveTimer);
+    clearTimeout(pollTimer);
+    cancelAnimationFrame(nextFrame);
+  }
+  if (handoff) handoff.dispose = dispose;
+
+  function currentEdit() {
+    return {view, slot, revision, photo, annotations, references, selected, drawingTool, drawingSizes, zoom,
+      instruction:$('taskText').value, left:viewport.scrollLeft, top:viewport.scrollTop, scroll:window.scrollY,
+      undoStack, redoStack, draftId, previousRequests, canDownload, nextRequest,
+      record, recordImages, follow:$('followText').value, target:$('followTarget').value, runSelection,
+      asset:['Notes','Original','Comparison','Result'].find(key => $('show'+key).getAttribute('aria-pressed') === 'true'),
+      divider:$('compareSlider').value};
+  }
+
+  function resumeEdit(state) {
+    connected = true;
+    canDownload = state.canDownload;
+    nextRequest = state.nextRequest;
+    previousRequests = state.previousRequests;
+    slot = state.slot;
+    revision = state.revision;
+    if (state.view === 'editor') {
+      Object.assign(drawingSizes, state.drawingSizes);
+      storedPhoto = state.photo;
+      editPhoto(state.photo, state.annotations, state.references, state.instruction);
+      if (annotations[state.selected]) openNote(state.selected, false, false);
+      selectTool(state.drawingTool);
+      draftId = state.draftId;
+      undoStack.push(...state.undoStack);
+      redoStack.push(...state.redoStack);
+      zoom = state.zoom;
+      sizeImage();
+      viewport.scrollTo(state.left, state.top);
+      if (JSON.stringify(annotations) !== JSON.stringify(state.annotations) ||
+          references.length !== state.references.length || $('taskText').value !== state.instruction) throw Error('批注核对失败');
+      saveLabel('已保留批注');
+    } else if (state.view === 'run') {
+      displayRecord(state.record, state.recordImages);
+      if (followDraft) {
+        followDraft.dirty = true;
+        $('followText').value = state.follow;
+        $('followTarget').value = state.target;
+      }
+      showAsset(({Notes:'notes', Original:'source', Comparison:'comparison', Result:'result'})[state.asset], state.runSelection);
+      $('compareSlider').value = state.divider;
+      updateDivider();
+    } else showEmptyCanvas();
+    controls();
+    window.scrollTo(0, state.scroll);
+  }
+
+  function mountUpdate(ui) {
+    const parsed = new DOMParser().parseFromString(ui.template, 'text/html');
+    const source = parsed.querySelector('script[src="./annotation.js"]');
+    if (!source || !parsed.getElementById('canvasVersion') || parsed.scripts.length !== 1) throw Error('画布不完整。');
+    source.remove();
+    const oldBody = document.body, oldHead = document.head;
+    const script = document.createElement('script');
+    const bridge = {state:currentEdit()};
+    script.handoff = bridge;
+    script.textContent = ui.script;
+    try {
+      document.head.replaceWith(parsed.head);
+      document.body.replaceWith(parsed.body);
+      document.body.append(script);
+      if (bridge.version !== ui.version || !bridge.activate) throw Error('新版未能加载。');
+    } catch (error) {
+      bridge.dispose?.();
+      document.head.replaceWith(oldHead);
+      document.body.replaceWith(oldBody);
+      window.scrollTo(0, bridge.state.scroll);
+      throw error;
+    } finally {
+      delete script.handoff;
+    }
+    dispose();
+    void bridge.activate(ui.token);
+    bridge.state = null;
+  }
+
+  async function acknowledge(token) {
+    try {
+      await callTool('product_image_canvas_update', {action:'commit',token});
+      void checkLocalVersion();
+    } catch {
+      notice('本页已切换，重新打开时请核对版本。');
+    }
+  }
+  versionButton.addEventListener('click', async event => {
+    if (!targetVersion) return;
+    event.preventDefault();
+    if (switching) return;
+    if (busy || composing || gesture || adjustment || pan || pinch || importing || pendingReferences ||
+        transmitting || exporting || loadingStatus || recordImages.loading || document.querySelector('dialog[open]')) {
+      return notice('请先完成当前操作，再点箭头切换。');
+    }
+    const target = targetVersion;
+    switching = true;
+    clearTimeout(versionTimer);
+    clearTimeout(pollTimer);
+    if (versionPanel.matches(':popover-open')) versionPanel.hidePopover();
+    document.body.inert = true;
+    versionButton.textContent = '切换中…';
+    try {
+      await flushDraft();
+      await followDraft?.saving;
+      if ((view === 'editor' && (!revision || saveTimer || $('saveStatus').hasAttribute('data-error'))) || followDraft?.failed)
+        throw Error('草稿未保存，请保存后重试。');
+      if (pending.size) throw Error('正在读取画布，请稍后再试。');
+      const ui = (await callTool('product_image_canvas_update', {action:'load',target}, 25000)).structuredContent;
+      if (!ui?.token || ui.version !== target || !newer(ui.version)) throw Error('新版尚未就绪。');
+      mountUpdate(ui);
+    } catch (error) {
+      switching = false;
+      document.body.inert = false;
+      versionButton.textContent = 'v' + version;
+      notice('未切换，当前内容已保留。' + error.message, true);
+      if (view === 'run') schedulePoll();
+      versionTimer = setTimeout(checkLocalVersion, 30000);
+    }
+  });
+
   const updateMessages = {
     checking: '正在检查更新，可以继续修图。',
     current: '自动更新已开启，当前已是最新版。',
@@ -26,7 +169,7 @@
     unknown: '暂时无法确认安装来源，已保留原设置。',
   };
   async function checkLocalVersion(manual = false) {
-    if (checking) return;
+    if (checking || switching || lifecycle.signal.aborted || !embedded) return;
     clearTimeout(versionTimer);
     const info = $('versionInfo');
     if (!connected) {
@@ -39,15 +182,14 @@
     if (manual) info.textContent = updateMessages.checking;
     try {
       const { running, cached, update } = (await callTool('check_product_image_update', {manual}, 4500)).structuredContent;
-      const available = newer(running) || newer(cached);
+      targetVersion = [running, cached].filter(newer).sort((a,b) => b.localeCompare(a,'en',{numeric:true}))[0];
+      const available = Boolean(targetVersion);
       versionButton.toggleAttribute('data-update', available);
-      versionButton.title = available ? '发现新版，查看切换方法' : '查看更新状态';
+      versionButton.title = available ? '保留当前内容，切换到 v' + targetVersion : '查看更新状态';
       retryUpdate.hidden = update === 'checking' || available;
       retryUpdate.textContent = ['current','local','pending'].includes(update) ? '检查更新' : '重试';
-      if (newer(running)) {
-        info.textContent = '服务已更新至 v' + running + '。确认草稿已保存后，在本对话重新打开画布。';
-      } else if (newer(cached)) {
-        info.textContent = '已下载 v' + cached + '，当前仍为 v' + running + '。请先保存草稿，再重新打开画布。若仍显示旧版，请重启 Codex。';
+      if (available) {
+        info.textContent = '已下载 v' + targetVersion + '，点左上角箭头保留内容并切换。';
       } else if (running !== version) {
         info.textContent = '当前服务为 v' + running + '，与画布版本不一致。';
       } else {
@@ -61,7 +203,12 @@
       info.textContent = updateMessages.unavailable;
       retryUpdate.hidden = false;
       retryUpdate.textContent = '重试';
-    } finally { checking = false; retryUpdate.disabled = false; }
+    } finally {
+      checking = false;
+      retryUpdate.disabled = false;
+      if (!switching && !lifecycle.signal.aborted && info.textContent !== updateMessages.checking)
+        versionTimer = setTimeout(checkLocalVersion, 30000);
+    }
   }
   retryUpdate.onclick = () => checkLocalVersion(true);
   setupUpdate.onclick = async () => {
@@ -371,8 +518,8 @@
   }
 
   $('saveStatus').onclick = () => { if (!busy && $('saveStatus').hasAttribute('data-error')) changed(); };
-  document.addEventListener('visibilitychange', () => { if (document.hidden) void flushDraft(); });
-  window.addEventListener('pagehide', flushDraft);
+  listen(document, 'visibilitychange', () => { if (document.hidden) void flushDraft(); });
+  listen(window, 'pagehide', flushDraft);
   $('discardDraft').onclick = () => {
     moreMenu.hidePopover();
     const dialog = $('discardDialog');
@@ -405,6 +552,7 @@
     if (files.length !== 1) return notice('请一次拖入一张商品图。', true);
     const generation = ++change;
     try {
+      ++importing;
       const next = await localPhoto(files[0]);
       if (view === 'empty') await saving;
       if (generation !== change || !(await allowReplace()) || generation !== change) return;
@@ -412,7 +560,7 @@
       changed();
     } catch (error) {
       if (generation === change) notice(error.message, true);
-    }
+    } finally { --importing; }
   }
 
   function fileInput(id, select) {
@@ -648,22 +796,22 @@
   }
 
   const filesDragged = event => event.dataTransfer?.types.includes('Files');
-  window.addEventListener('dragover', event => {
+  listen(window, 'dragover', event => {
     if (!filesDragged(event)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = busy ? 'none' : 'copy';
     document.body.toggleAttribute('data-drag', !busy);
   });
-  window.addEventListener('dragleave', event => {
+  listen(window, 'dragleave', event => {
     if (!event.relatedTarget) document.body.removeAttribute('data-drag');
   });
-  window.addEventListener('drop', event => {
+  listen(window, 'drop', event => {
     if (!filesDragged(event)) return;
     event.preventDefault();
     document.body.removeAttribute('data-drag');
     void choose([...event.dataTransfer.files]);
   });
-  window.addEventListener('paste', event => {
+  listen(window, 'paste', event => {
     if (event.target.closest?.('dialog') && !referenceDialog.open) return;
     const data = event.clipboardData;
     const files = [...(data?.files ?? [])].filter(file => !file.type || file.type.startsWith('image/'));
@@ -834,7 +982,7 @@
     const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
     scale(Math.exp(-clamp(delta, -100, 100) / 280), event);
   }, { passive: false });
-  new ResizeObserver(() => sizeImage()).observe(viewport);
+  observe(viewport, () => sizeImage());
 
   // Keep the two opposite corners in the original coordinate format. Rotate in
   // image pixels, since normalized x and y have different scales on a non-square photo.
@@ -1021,26 +1169,15 @@
     viewport.toggleAttribute('data-pan', holdingSpace || drawingTool === 'pan');
   }
 
-  // Reuse the same controls across sizes, without covering the photo.
-  const compactTools = matchMedia('(max-width: 539px)');
   const contextBar = document.createElement('div');
   contextBar.id = 'contextBar';
   $('composer').before(contextBar);
-  const editActions = $('moreButton').parentElement;
-  function dockTools() {
-    if (compactTools.matches) {
-      $('editTools').prepend($('toolGroup'));
-      $('peek').after(editActions);
-    } else {
-      $('editBoard').prepend($('toolGroup'));
-      $('editTools').prepend(editActions);
-    }
+  function dockHints() {
     if (narrow.matches) contextBar.append($('hint'), $('canvasSize'));
     else $('peek').after($('hint'), $('canvasSize'));
   }
-  compactTools.addEventListener('change', dockTools);
-  narrow.addEventListener('change', dockTools);
-  dockTools();
+  narrow.addEventListener('change', dockHints, {signal:lifecycle.signal});
+  dockHints();
 
   function selectTool(tool) {
     if ((tool === 'erase' || tool === 'moveBrush') && annotations[selected]?.tool !== 'brush') tool = 'brush';
@@ -1663,7 +1800,7 @@
     changed(120);
   }
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) viewport.addEventListener(name, stopPan);
-  window.addEventListener('blur', () => {
+  listen(window, 'blur', () => {
     peek(false);
     stopPan();
     holdingSpace = false;
@@ -1773,10 +1910,10 @@
     setPan();
   });
   viewport.addEventListener('blur', () => { holdingSpace = false; setPan(); });
-  window.addEventListener('keyup', event => {
+  listen(window, 'keyup', event => {
     if (event.code === 'Space') { holdingSpace = false; setPan(); }
   });
-  window.addEventListener('keydown', event => {
+  listen(window, 'keydown', event => {
     if (event.isComposing || composing || event.keyCode === 229) return;
     if (event.key === 'Escape' && gesture) {
       event.preventDefault();
@@ -1844,7 +1981,7 @@
     if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
   }
 
-  window.addEventListener('message', event => {
+  listen(window, 'message', event => {
     if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
     const { id, result, error, method, params } = event.data;
     if (method === 'ui/notifications/host-context-changed') setTheme(params?.theme);
@@ -1948,8 +2085,9 @@
     entry.saving = entry.saving.then(async () => {
       if (state !== entry.pending) return;
       const saved = await followCall(entry,'save',state);
+      entry.failed = false;
       entry.revision = saved.revision;
-    }).catch(() => { if (followDraft === entry) notice('续修草稿未保存，请核对是否有其他画布打开了这单。',true); });
+    }).catch(() => { entry.failed = true; if (followDraft === entry) notice('续修草稿未保存，请核对是否有其他画布打开了这单。',true); });
     controls();
   }
   $('followTarget').onchange = $('followText').oninput = saveFollow;
@@ -2197,7 +2335,7 @@
   $('showComparison').onclick = () => showAsset('comparison');
   $('showResult').onclick = () => showAsset('result');
   $('compareSlider').oninput = updateDivider;
-  new ResizeObserver(sizeResult).observe($('runImage'));
+  observe($('runImage'), sizeResult);
 
   function displayRecord(next, images) {
     ++change;
@@ -2287,7 +2425,7 @@
   }
   $('refreshRun').onclick = refreshRecord;
   $('retrySend').onclick = transmit;
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshRecord(); });
+  listen(document, 'visibilitychange', () => { if (!document.hidden) void refreshRecord(); });
 
   async function keepEditing(useResult) {
     const asset = useResult ? 'result' : 'source';
@@ -2521,6 +2659,7 @@
   for (const button of document.querySelectorAll('[data-export]')) button.onclick = () => exportResult(button.dataset.export);
   $('primary').onclick = () => sendDraft();
 
+  $('historyButton').title = '查看修图记录和草稿';
   $('historyButton').onclick = async () => {
     await flushDraft();
     if (view === 'editor' && $('saveStatus').hasAttribute('data-error')) return notice('草稿尚未保存。请先点击左上角重试。', true);
@@ -2621,5 +2760,9 @@
   $('historyButton').hidden = !embedded;
   $('previewOnly').hidden = embedded;
   controls();
-  if (embedded) void connect();
+  if (handoff) {
+    resumeEdit(handoff.state);
+    handoff.version = version;
+    handoff.activate = acknowledge;
+  } else if (embedded) void connect();
 })();

@@ -1,4 +1,4 @@
-import { checkForUpdate, updateStatus } from './auto-update.mjs';
+import { checkForUpdate, updateStatus, installedCanvas } from './auto-update.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -34,11 +34,34 @@ const assets = { source: 'source.png', reference: 'reference.png', result: outpu
 const maxReferences = 4;
 const refIndex = { type: 'integer', minimum: 0, maximum: maxReferences - 1 };
 const refFile = index => index ? 'reference-' + (index + 1) + '.png' : assets.reference;
-// Never load code from a neighbouring version or cross marketplace boundaries.
+// An acknowledged canvas is shared by new panels of this service. Existing panels opt in individually.
+let active = { version, html: canvasHtml };
+const staged = new Map();
+async function canvasUpdate(args, thread) {
+  if (!thread) throw Error('无法核实当前对话。');
+  if (args.action === 'commit') {
+    const entry = staged.get(thread);
+    if (!entry || entry.token !== args.token || entry.expires < Date.now()) throw Error('请重新检查更新。');
+    staged.delete(thread);
+    if (entry.version.localeCompare(active.version, 'en', { numeric: true }) > 0) active = {version:entry.version, html:entry.html};
+    return success('画布已切换', {version:active.version});
+  }
+  if (args.action !== 'load' || typeof args.target !== 'string') throw Error('更新请求无效。');
+  let ui;
+  try { ui = await installedCanvas(args.target, version); }
+  catch { throw Error('尚未核实新版来源和完整性，原画布已保留。请稍后重试。'); }
+  if (!ui) throw Error('新版包含后台变更。草稿已保留，请重启 Codex 后使用。');
+  for (const [key, entry] of staged) if (entry.expires < Date.now()) staged.delete(key);
+  const token = randomUUID();
+  const html = ui.template.replace('<script src="./annotation.js" defer></script>', () => '<script>' + ui.script + '</script>');
+  staged.set(thread, {version:ui.version, html, token, expires:Date.now() + 60000});
+  return success('已校验新版画布', {...ui, token});
+}
+
 async function localVersions() {
   const folder = fileURLToPath(new URL('.', import.meta.url));
   const parent = path.dirname(folder);
-  const current = { running: version, update: updateStatus() };
+  const current = { running: active.version, update: updateStatus() };
   if (path.basename(folder) !== version || path.basename(parent) !== pluginName) return current;
   const versions = (await readdir(parent, { withFileTypes: true }))
     .filter(entry => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
@@ -53,6 +76,12 @@ async function localVersions() {
 }
 
 const tools = [
+  {
+    name: 'product_image_canvas_update',
+    description: '切换到本机已安装且通过校验的兼容画布。',
+    inputSchema: input({action: choice('load','commit'), target:string, token:string}, ['action']),
+    _meta: appOnly,
+  },
   {
     name: 'check_product_image_update',
     description: '仅核对商品图标注自身来源，已连接官方仓库时通过 Codex 刷新市场。',
@@ -727,14 +756,15 @@ async function respond({ method, params = {} }) {
     case 'resources/templates/list': return { resourceTemplates: [] };
     case 'resources/read': {
       if (params.uri !== resourceUri) throw new Error('找不到该画布资源。');
-      return { contents: [{ uri: resourceUri, mimeType: uiType, text: canvasHtml }] };
+      return { contents: [{ uri: resourceUri, mimeType: uiType, text: active.html }] };
     }
     case 'tools/call': {
       const args = params.arguments ?? {};
       const thread = threadId(params._meta);
       switch (params.name) {
+        case 'product_image_canvas_update': return canvasUpdate(args, thread);
         case 'check_product_image_update':
-          checkForUpdate(version, args.manual === true);
+          checkForUpdate(active.version, args.manual === true);
           return success('检查更新', await localVersions());
         case 'product_image_local_versions':
           return success('本机版本', await localVersions());
@@ -747,7 +777,7 @@ async function respond({ method, params = {} }) {
           return success('终稿文件', await exportFinal(job, args.action));
         }
         case 'open_product_image_annotation': {
-          checkForUpdate(version);
+          checkForUpdate(active.version);
           if (args.id) await loadJob(args.id, thread);
           return success('已打开商品图标注。', { ...(args.id && { id: args.id }) });
         }
