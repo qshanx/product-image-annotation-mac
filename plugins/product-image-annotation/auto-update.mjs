@@ -1,4 +1,4 @@
-// Codex owns the marketplace and installation. Never load downloaded code into a running edit.
+// Codex owns installation. Only a verified, compatible UI can be activated in place.
 import { execFile } from 'node:child_process';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -44,7 +44,7 @@ async function codexPath() {
   throw Error('Codex CLI unavailable');
 }
 
-async function refresh(version) {
+async function installedPlugin() {
   const executable = await codexPath();
   const env = { ...process.env, CODEX_HOME: home, GIT_TERMINAL_PROMPT: '0' };
   if (windows && env.LOCALAPPDATA) {
@@ -60,6 +60,11 @@ async function refresh(version) {
   };
   const listing = await cli('list', '--marketplace', market);
   const plugin = listing.installed.find(entry => entry.pluginId === name + '@' + market);
+  return { plugin, cli };
+}
+
+async function refresh(version) {
+  const { plugin, cli } = await installedPlugin();
   if (!plugin || !plugin.installed) return 'unknown';
   if (!plugin.enabled) return 'disabled';
   const source = plugin.marketplaceSource;
@@ -100,3 +105,44 @@ export function checkForUpdate(version, manual = false) {
 }
 
 export function updateStatus() { return status; }
+
+// Capture the service contract at startup. Codex can retire the old directory
+// before the user finishes editing. No new backend module is imported here.
+const serviceFiles = ['mcp.json', 'backend.mjs', 'auto-update.mjs', 'local-edit.mjs', 'prompts.mjs', 'export.mjs'];
+const service = await Promise.all(serviceFiles.map(file => readFile(path.join(folder, file))));
+
+async function trustedReader(plugin) {
+  const source = plugin.marketplaceSource;
+  const root = plugin.source?.path;
+  if (source?.sourceType !== 'git' || source.source?.replace(/\/$/, '').replace(/\.git$/, '') !== expected ||
+      (source.ref && source.ref !== 'main') || !root || !path.isAbsolute(root) ||
+      path.basename(root) !== name || path.basename(path.dirname(root)) !== 'plugins') throw Error('非正式更新源');
+  const git = async (...args) => (await run('/usr/bin/git', args, {
+    cwd: path.resolve(root, '../..'), timeout: 5000, encoding: 'buffer', maxBuffer: 1024 * 1024,
+    env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+  })).stdout;
+  const head = (await git('rev-parse', 'HEAD')).toString().trim();
+  if ((await git('symbolic-ref', 'HEAD')).toString().trim() !== 'refs/heads/main' ||
+      (await git('remote', 'get-url', 'origin')).toString().trim().replace(/\.git$/, '') !== expected ||
+      (await git('rev-parse', 'refs/remotes/origin/main')).toString().trim() !== head) throw Error('更新源未同步');
+  return file => git('cat-file', 'blob', head + ':plugins/' + name + '/' + file);
+}
+
+export async function installedCanvas(target, current) {
+  if (windows || path.dirname(folder) !== cache || !/^\d+\.\d+\.\d+$/.test(target) ||
+      target.localeCompare(current, 'en', { numeric: true }) <= 0) throw Error('不可切换到指定版本');
+  const { plugin } = await installedPlugin();
+  if (!plugin?.installed || !plugin.enabled || plugin.version !== target) throw Error('安装尚未完成');
+  const trusted = await trustedReader(plugin);
+  const contents = await Promise.all([...serviceFiles, 'plugin.json', '画布预览.html', 'annotation.js'].map(async file => {
+    const bytes = await readFile(path.join(cache, target, file));
+    if (!bytes.equals(await trusted(file))) throw Error('更新文件校验失败');
+    return bytes;
+  }));
+  const [manifest, template, script] = contents.slice(service.length).map(bytes => bytes.toString('utf8'));
+  const info = JSON.parse(manifest);
+  if (info.name !== name || info.version !== target || !script.includes("const version = '" + target + "';") ||
+      !template.includes('<script src="./annotation.js" defer></script>')) throw Error('画布版本不匹配');
+  if (!service.every((bytes, index) => bytes.equals(contents[index]))) return null;
+  return { version: target, template, script };
+}
