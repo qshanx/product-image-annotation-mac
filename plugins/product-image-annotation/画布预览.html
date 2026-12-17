@@ -78,28 +78,34 @@ body[data-drag] :is(.empty,.viewport){outline:2px solid var(--ring);outline-offs
 .board-controls .hint{flex:1 1 120px;color:var(--muted);font-size:12px;padding-left:1px;min-width:0}
 .size-slot:empty,.size-slot:has(.size[hidden]){display:none}
 #noteSize .size{min-height:31px}
-#noteSize .size input{width:100%;max-width:170px}
 .inspector{min-width:0;padding:11px;border:1px solid var(--line);border-radius:10px;background:var(--shelf)}
 #sharedSummary,#runInstruction{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
 #sharedSummary{display:block;width:100%;text-align:left;background:var(--active);padding:5px 8px;font-size:12px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:30px}
 #runInstruction{margin-bottom:10px}
 #editor .inspector{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 6px;align-items:center}
-.note-nav{display:flex;gap:5px;align-items:center;flex-wrap:wrap;min-width:0}
-.note-nav button{min-height:30px;padding:2px 5px;color:var(--accent);font-size:12px;font-weight:600}
-#summaryToggle{border-color:var(--line);background:var(--paper)}
-#summaryToggle span+span{display:inline-block}
-#summaryToggle[aria-expanded=true] span+span{transform:rotate(180deg)}
-#missingNote,#inputHint[data-required]{color:var(--muted)}
-#missingNote{text-decoration:underline;text-underline-offset:3px}
+.note-nav{display:flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums;min-width:0}
+.note-nav button{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:32px;min-width:32px;padding:3px 7px;color:var(--muted);font-size:12px;font-weight:520}
+#summaryToggle,#returnNote{color:var(--accent);background:var(--active);font-weight:620}
+#summaryToggle svg,#missingNote svg{width:13px;height:13px}
+#summaryToggle[aria-expanded=true] svg{transform:rotate(180deg)}
+#adjustNote[aria-expanded=true]{color:var(--accent);background:var(--active)}
+#missingNote{gap:1px}
+#doneNote{gap:0}
+#remaining{white-space:nowrap}
+#noteNav[data-protected] #summaryToggle{background:#fff1d9;color:#833800}
+#noteNav[data-selected] #noteCount::before{content:"批注 ";font-weight:520}
+#editor .note-nav #summaryToggle{padding-inline:9px}
+#noteNav[data-selected] #summaryToggle{font-size:13px}
+#noteNav #missingNote:hover{color:var(--accent)}
+#noteNav #missingNote:focus-visible{outline-offset:-1px}
+#inputHint[data-required]{color:var(--muted)}
 #inputHint:empty{display:none}
 #composer,#notePanel,#sharedSummary,#notes{grid-column:1/-1;min-width:0}
 #composer label{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
 textarea,input[type=text]{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 8px;width:100%;min-width:0}
-#notePanel{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-#angleField{flex-basis:100%}
-.note-actions{display:flex;align-items:center;gap:2px;flex-wrap:wrap;margin-left:auto}
-.note-actions button{font-size:12px;min-height:30px;padding:3px 6px;color:var(--muted)}
-.note-actions .done{color:var(--accent);font-weight:550}
+#angleField{width:100%;padding:3px 5px}
+.note-actions{display:flex;gap:4px;flex-wrap:wrap}
+.note-actions button{min-height:32px;padding:4px 8px;font-size:13px}
 #notes,#runNotes{list-style:none;margin:0;padding:0;max-height:154px;overflow:auto;scrollbar-width:thin}
 #notes button,#runNotes button{display:flex;align-items:center;gap:8px;width:100%;padding:6px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 #notes button[data-missing]{color:var(--muted)}
@@ -110,7 +116,6 @@ textarea,input[type=text]{border:1px solid var(--line);border-radius:7px;backgro
   #editor .layout{grid-template-columns:minmax(0,1fr) 264px}
 }
 #moveBrush[aria-pressed=true]{color:var(--accent)}
-.note-actions .done:hover{border-color:var(--ring)}
 .reference{border-top:1px solid var(--line);padding-top:6px;margin-top:10px}
 .reference-list{display:flex;grid-column:1/-1;align-items:center;gap:5px;min-width:0}
 .reference-list button{display:flex;align-items:center;gap:4px;padding:3px;min-width:0;max-width:126px;flex:1 1 0;font-size:12px;border-color:var(--line);background:var(--shelf)}
@@ -170,33 +175,22 @@ dialog::backdrop{background:#10251e72}
   .board-controls{min-height:34px;padding:0;gap:4px}
   .board-controls .hint{flex:1 1 100px}
   .zoom-controls button{min-height:32px;padding:3px 5px;min-width:30px}
-  #editor .inspector{position:relative}
-  #notes{position:absolute;bottom:calc(100% + 4px);left:0;width:min(340px,100%);background:var(--paper);box-shadow:0 6px 24px #17251e21;border:1px solid var(--line);border-radius:12px;padding:4px;max-height:min(124px,25dvh);z-index:2}
-  #notes button{min-height:34px;padding:5px}
-  #notes button span+span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   #editor .inspector{border:0;background:var(--paper);padding:0}
-  #noteSize{flex:1}
-  #noteSize input{width:60px;min-width:26px}
 }
 @media(max-width:420px){
   h1{font-size:14px;white-space:nowrap}
-  .angle,.note-actions{gap:3px}
-  .note-nav{gap:2px}
-  .note-nav button{padding-inline:3px}
-  .note-actions button{padding-inline:4px}
-  #noteSize .size input{min-width:24px;width:60px}
+  .angle{gap:3px}
 }
 @media(pointer:coarse){
   button,.toolbar button{min-height:44px;min-width:44px}
   .marker,.handle{min-width:0;min-height:0}
   .marker::before,.handle::before{content:"";position:absolute;inset:-8px}
-  #notePanel textarea{font-size:16px}
 }
 #peek,#removeNote,#jobDetails button{font-size:12px;padding:3px 6px;min-height:30px;color:var(--muted)}
 .viewport[data-protecting] :is(.marker,.handle){pointer-events:none}
 #peek{user-select:none;touch-action:none;color:var(--accent);font-weight:550}
 #peek:active{background:var(--active)}
-#removeNote{margin-right:10px}
+#removeNote{border-top:1px solid var(--line);border-radius:0;text-align:left;margin-top:4px;padding:7px 8px 4px;width:100%;font-size:13px}
 #removeNote:hover{color:var(--error)}
 #toggleRole{color:var(--accent);font-weight:550}
 #lens{position:fixed;z-index:6;border:2px solid white;border-radius:50%;box-shadow:0 0 0 1px #152b2a60,0 4px 14px #152b2a45;pointer-events:none;background:var(--paper)}
@@ -336,7 +330,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 .compose-actions{justify-content:space-between;padding-top:6px}
 #editor .reference{flex-wrap:nowrap;margin:0;padding:0;border:0}
 #editor .reference button:hover:enabled,#peek:hover:enabled{color:var(--accent)}
-#editor #primary{min-height:33px;border:0;border-radius:18px;padding:5px 12px;color:var(--on-accent);font-size:13px;font-weight:600}
+#editor #primary{min-height:33px;border:0;border-radius:10px;padding:5px 12px;color:var(--on-accent);font-size:13px;font-weight:600}
 #editor #primary:disabled{background:var(--stage);color:var(--muted);opacity:1}
 #referenceCard{margin:0 0 7px;gap:6px}
 #referenceCard button{border-radius:9px;background:var(--shelf)}
@@ -382,13 +376,12 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 #toolGroup button:focus-visible{outline-offset:-2px}
 #toolGroup button:disabled{opacity:.45}
 .edit-actions{gap:1px}
-#editor #composer{border-radius:14px;padding:8px 9px}
-#editor #composer textarea{font-size:14px;padding:1px 3px;min-height:26px;max-height:min(96px,14dvh)}
+#editor #composer{border-radius:14px;padding:9px 10px}
+#editor #composer textarea{font-size:14px;padding:2px 4px;min-height:26px;max-height:min(96px,14dvh)}
 #editor .compose-actions{padding-top:5px}
 #editor .reference button{font-weight:500;gap:4px;padding:3px 5px;color:var(--muted)}
-#editor #reusePrompt{color:var(--accent)}
 #editor .reference button:focus-visible{outline-offset:-1px}
-#editor .reference{gap:2px}
+#editor .reference{gap:5px}
 #promptSearch{margin:0 0 8px;padding:8px 10px}
 #promptList:not(:empty):not(:has(>div:not([hidden])))::after{content:"没有匹配的要求";display:block;text-align:center;padding:12px;color:var(--muted)}
 #promptList button[data-use] .small{white-space:nowrap;max-width:100%}
@@ -405,9 +398,20 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 #peek{gap:4px}
 #sizeField{min-height:30px}
 #editor #sizeField input{max-width:100px}
-#editor #notePanel{min-height:30px}
+#notes,#notePanel{--panel-width:min(320px,100vw - 16px);margin:0;width:var(--panel-width);padding:6px;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:12px;box-shadow:0 6px 24px #17251e24;overflow:auto;overscroll-behavior:contain}
+#notePanel{--panel-width:min(236px,100vw - 16px)}
+#notes button span+span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#notes button[aria-pressed=true]{color:var(--accent);border-color:transparent}
+#notes button[data-missing] .num{background:transparent;border:1px solid var(--line)}
+#noteSize .size{justify-content:space-between;padding:4px 8px}
+#editor #noteSize input{max-width:124px;min-width:0;flex:1}
+#editor #viewTools{min-height:42px;padding:5px 0}
+#editor #viewTools .hint{margin:0;text-align:left}
+#editor .note-nav{flex-wrap:wrap}
+#editor #viewTools .hint:has(+ #canvasSize .size:not([hidden])){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+
 #editor .inspector{align-content:start}
-#editor #inputHint:not([data-required]){position:absolute;clip-path:inset(50%);width:1px;overflow:hidden}
+#editor #inputHint{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 #editBoard .hint{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 @media(min-width:821px){
   #editor .layout{grid-template-columns:minmax(0,1fr) clamp(270px,32vw,360px)}
@@ -420,20 +424,25 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 }
 @media(max-width:820px){
   #editor .inspector{gap:4px}
-  #editor .inspector:has(#notePanel:not([hidden])) #contextBar{display:none}
-  #contextBar{display:flex;align-items:center;justify-content:space-between;min-width:0;height:30px;gap:5px;color:var(--muted);font-size:12px;padding:0 4px}
-  #contextBar .hint{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-  #notePanel{grid-row:1}
-  #notePanel .note-actions{margin-left:auto}
-  #editor #notePanel:has(#noteSize .size:not([hidden])) #noteSize input{width:60px}
-  #editor #notePanel:has(#noteSize .size:not([hidden])) #removeNote{margin-right:0}
-  #editor .note-nav{grid-row:2}
-  #editor #notePanel{gap:2px}
-  #editor .note-actions button{padding-inline:5px}
-  #editor .board-controls{border-bottom:1px solid var(--line)}
-  #editor #canvasSize:has(.size:not([hidden])){flex:none}
+  #editor #viewTools .note-nav{flex-wrap:nowrap;flex-shrink:0}
+  #editor #viewTools:has(.note-nav button:not([hidden])) .hint{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #editor #viewTools .zoom-controls{margin-left:0}
+  #editor #peek{margin-left:auto}
+  #editor #canvasSize{margin-right:auto}
 }
-@media(min-width:821px){#contextBar{display:none}}
+@media(max-width:540px){
+  #editor .note-nav #summaryToggle{padding-inline:5px}
+  #noteNav[data-selected] #noteCount::before{content:none}
+  #editor #peek span,#noteNav[data-multi] #adjustNote span{display:none}
+  #editor .note-nav{gap:1px}
+  #editor .note-nav button{padding-inline:4px}
+  #editor .reference{gap:1px}
+  #editor #viewTools .hint{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #editor #canvasSize:has(.size:not([hidden])){flex:1;min-width:0}
+  #editor #canvasSize .size input{min-width:0;flex:1}
+  #editor #canvasSize .size span{white-space:nowrap}
+  #editor #viewTools .zoom-controls button{min-width:28px;padding-inline:3px}
+}
 @media(max-width:599px){
   header.top:has(#editTools:not([hidden])){flex-wrap:wrap;row-gap:4px}
   #editTools{display:contents}
@@ -453,11 +462,27 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   #editor .reference:has(#reusePrompt:not([hidden])) #referenceLabel{display:none}
   #editor .reference:has(#reusePrompt:not([hidden])) #addReference{min-width:30px;justify-content:center}
 }
+@media(max-width:389px){
+  #doneDetail,#missingNote svg{display:none}
+  #editor #viewTools .note-nav button{padding-inline:2px}
+  #editor #viewTools #summaryToggle{gap:1px;padding-inline:4px}
+  #editor #viewTools #noteCount{font-size:12px;word-spacing:-2px}
+  #editor #viewTools #missingNote{padding-inline:3px}
+  #editor #viewTools:has(#noteNav[data-multi]) #sizeLabel{position:absolute;clip-path:inset(50%);width:1px;overflow:hidden}
+  #editor #viewTools{gap:1px}
+  #editor #peek{min-width:30px;padding-inline:3px}
+  #editor #viewTools .zoom-controls button{padding-inline:2px;min-width:26px}
+}
 @media(max-width:374px){
-  #peek span{display:none}
-  #peek{min-width:32px}
   #referenceCard .ref-chip{flex-direction:column;gap:0}
   #referenceCard .ref-chip select{width:100%;flex:none;height:24px}
+}
+@media(min-width:821px){
+  #noteNav[data-selected] #noteCount::before{content:none}
+  #adjustNote span{display:none}
+}
+@media(pointer:coarse){
+  #editor #composer textarea{font-size:16px}
 }
 </style>
 </head>
@@ -554,11 +579,13 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
         </div>
       </div>
       <aside class="inspector" aria-label="图片批注">
-        <div class="note-nav">
-          <button id="summaryToggle" type="button" aria-controls="notes" aria-expanded="false" hidden><span id="noteCount"></span> <span aria-hidden="true">⌄</span></button>
+        <div class="note-nav" id="noteNav" role="group" aria-label="批注">
+          <button id="summaryToggle" type="button" popovertarget="notes" aria-controls="notes" aria-expanded="false" hidden><span id="noteCount"></span><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
           <button id="returnNote" type="button" hidden>回到批注</button>
-          <button id="missingNote" type="button" hidden></button>
+          <button id="missingNote" type="button" hidden><span id="remaining"></span><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></button>
           <span id="inputHint" class="small" role="status"></span>
+          <button type="button" id="adjustNote" popovertarget="notePanel" aria-label="调整当前选区" aria-expanded="false" hidden><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg><span>调整</span></button>
+          <button type="button" id="doneNote" hidden><span id="doneLabel">共用</span><span id="doneDetail">要求</span></button>
         </div>
         <div id="composer">
           <div id="referenceCard" class="reference-list" role="group" aria-label="参考图，点击预览或说明用途" hidden></div>
@@ -579,24 +606,22 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
             <button type="button" id="primary" class="primary" aria-keyshortcuts="Meta+Enter" hidden><span id="sendLabel">发送</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
           </div>
         </div>
-        <div id="notePanel" hidden>
+        <div id="notePanel" popover role="group" aria-label="调整当前选区">
           <div id="noteSize" class="size-slot"></div>
-          <button type="button" id="removeNote" class="quiet" title="删除当前选区，可撤销">删除</button>
           <div class="note-actions">
             <button type="button" id="toggleRole" hidden>设为保护</button>
-            <button type="button" id="fineTune" aria-controls="angleField" aria-expanded="false">微调</button>
             <button type="button" id="reverse" hidden>反转箭头</button>
             <button type="button" id="moveBrush" hidden>移动选区</button>
-            <button type="button" id="doneNote" class="done">共用要求</button>
           </div>
           <div id="angleField" class="angle" hidden>
             <label for="angle">旋转</label>
             <input id="angle" type="range" min="-180" max="180" step="1" value="0" aria-label="框选角度">
             <button id="resetAngle" type="button" title="恢复水平" aria-label="恢复水平"><output id="degrees" for="angle">0°</output>↺</button>
           </div>
+          <button type="button" id="removeNote" class="quiet" title="删除当前选区，可撤销">删除此处</button>
         </div>
         <button type="button" id="sharedSummary" hidden></button>
-        <ol id="notes" aria-label="批注摘要" hidden></ol>
+        <ol id="notes" aria-label="批注摘要" popover></ol>
 
       </aside>
     </div>

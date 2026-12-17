@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.26';
+  const version = '0.4.27';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -331,17 +331,18 @@
     $('exportTools').hidden = $('download').hidden = !embedded || view !== 'run' || record?.status !== 'complete';
     $('prompts').disabled = busy || isProtected(annotations[selected]);
     $('followPrompts').disabled = busy || transmitting;
-    const target = missing.find(index => index !== selected) ?? missing[0];
+    const target = missing.find(index => selected === null || index > selected) ?? missing[0];
     const jump = $('missingNote');
-    jump.hidden = !missing.length || (count === 1 && selected === 0);
-    jump.textContent = missing.length ? '第 ' + (target + 1) + ' 处待填' : '';
-    jump.title = missing.map(i => '第 ' + (i + 1) + ' 处').join('、') + '待填';
-    jump.onclick = () => openNote(target, true);
+    jump.hidden = !missing.length || count === 1;
+    $('remaining').textContent = missing.length + ' 处待填';
+    jump.title = missing.length ? '跳到第 ' + (target + 1) + ' 处，跳过保护区' : '';
+    jump.disabled = busy;
+    jump.onclick = () => { if (target !== undefined) openNote(target, true); };
     const hint = $('inputHint');
     hint.textContent = onlyProtection ? '再框出要修改的地方' : count > 1 || (count && selected === null) ? ''
       : invalid ? (count ? '修改这处' : '框选局部，或写整图要求') : whole ? '整图要求' : '修改要求';
     hint.toggleAttribute('data-required', Boolean(onlyProtection));
-    $('returnNote').hidden = count !== 1 || selected !== null || missing.length > 0;
+    $('returnNote').hidden = count !== 1 || selected !== null;
     for (const [index, entry] of Array.from($('notes').children).entries()) {
       entry.firstElementChild.toggleAttribute('data-missing', missing.includes(index));
     }
@@ -357,9 +358,9 @@
     $('followText').disabled = $('followTarget').disabled = busy || transmitting;
     $('followSend').disabled = busy || transmitting || !connected || composing || !$('followText').value.trim()
       || (!$('followTarget').hidden && !$('followTarget').value);
-    for (const name of ['toggleRole', 'fineTune', 'moreButton', 'replace', 'taskText', 'noteText', 'addReference', 'removeReference', 'removeNote', 'reverse', 'size', 'angle', 'resetAngle']) $(name).disabled = busy;
+    for (const name of ['toggleRole', 'moreButton', 'replace', 'taskText', 'noteText', 'addReference', 'removeReference', 'removeNote', 'reverse', 'size', 'angle', 'resetAngle']) $(name).disabled = busy;
     for (const button of tools) button.disabled = busy || (button.dataset.tool === 'erase' && annotations[selected]?.tool !== 'brush');
-    $('moveBrush').disabled = $('doneNote').disabled = busy;
+    $('adjustNote').disabled = $('moveBrush').disabled = $('doneNote').disabled = busy;
     $('addReference').disabled = busy || references.length >= maxReferences;
     for (const control of $('referenceCard').querySelectorAll('button,select')) control.disabled = busy;
     const targetField = $('noteInput').hidden ? $('taskText') : $('noteText');
@@ -858,8 +859,6 @@
     noteEditing = false;
     draftId = undefined;
     undoStack.length = redoStack.length = 0;
-    $('summaryToggle').setAttribute('aria-expanded', 'false');
-    $('fineTune').setAttribute('aria-expanded', 'false');
     $('photo').src = photo.url;
     zoom = 1;
     selectTool('rectangle');
@@ -965,7 +964,6 @@
     positionMarkers();
     syncSize();
     drawOverlay();
-    placeNotePanel();
   }
 
   function scale(factor, event) {
@@ -1174,15 +1172,21 @@
     viewport.toggleAttribute('data-pan', holdingSpace || drawingTool === 'pan');
   }
 
-  const contextBar = document.createElement('div');
-  contextBar.id = 'contextBar';
-  $('composer').before(contextBar);
-  function dockHints() {
-    if (narrow.matches) contextBar.append($('hint'), $('canvasSize'));
-    else $('peek').after($('hint'), $('canvasSize'));
+  // In the side panel the selection and view controls share one line.
+  function dockControls() {
+    for (const panel of [$('notes'), $('notePanel')]) {
+      if (panel.matches(':popover-open')) panel.hidePopover();
+    }
+    if (narrow.matches) {
+      $('viewTools').prepend($('noteNav'));
+      $('canvasSize').after($('peek'));
+    } else {
+      $('composer').before($('noteNav'));
+      $('viewTools').prepend($('peek'));
+    }
   }
-  narrow.addEventListener('change', dockHints, {signal:lifecycle.signal});
-  dockHints();
+  narrow.addEventListener('change', dockControls, {signal:lifecycle.signal});
+  dockControls();
 
   function selectTool(tool) {
     if ((tool === 'erase' || tool === 'moveBrush') && annotations[selected]?.tool !== 'brush') tool = 'brush';
@@ -1213,6 +1217,7 @@
     $('hint').textContent = hint;
     $('hint').title = hint;
     $('sizeLabel').textContent = drawingTool === 'brush' ? '笔刷大小' : drawingTool === 'erase' ? '橡皮大小' : relevant ? '选中范围' : '范围';
+    $('sizeField').title = $('sizeLabel').textContent;
     if ($('sizeField').hidden) return;
     $('size').value = relevant && drawingTool === 'arrow' ? clamp(Math.round(item.diameter * $('sheet').clientWidth), 6, 120) : drawingSizes[drawingTool];
   }
@@ -1367,7 +1372,6 @@
   function refreshSelection(item) {
     placeHandles(item);
     positionMarkers();
-    placeNotePanel();
     redrawSoon();
   }
 
@@ -1537,8 +1541,7 @@
   function paintHandles(item) {
     const handles = $('targetHandles');
     handles.replaceChildren();
-    $('fineTune').hidden = item?.tool !== 'rectangle' || wholeImage(item);
-    $('angleField').hidden = $('fineTune').hidden || $('fineTune').getAttribute('aria-expanded') !== 'true';
+    $('angleField').hidden = item?.tool !== 'rectangle' || wholeImage(item);
     if (!item || wholeImage(item)) return;
     handleNames[item.tool].forEach((name, index) => {
       const handle = document.createElement('button');
@@ -1558,34 +1561,32 @@
     placeHandles(item);
   }
 
-  function placeNotePanel() {
-    const panel = $('notePanel');
-    const item = annotations[selected];
-    const docking = narrow.matches && view === 'editor' && item && !panel.hidden;
-    const size = $('sizeField');
-    const slot = docking ? $('noteSize') : $('canvasSize');
-    if (size.parentElement !== slot) slot.append(size);
+  // Open above the controls in the narrow editor and below them in the inspector.
+  for (const id of ['summaryToggle', 'adjustNote']) {
+    const button = $(id);
+    const panel = button.popoverTargetElement;
+    panel.onbeforetoggle = event => {
+      const opening = event.newState === 'open';
+      button.setAttribute('aria-expanded', String(opening));
+      if (!opening) {
+        if (id === 'summaryToggle') highlight(null);
+        return;
+      }
+      const box = button.getBoundingClientRect();
+      const above = box.top > innerHeight - box.bottom;
+      panel.style.top = above ? 'auto' : box.bottom + 5 + 'px';
+      panel.style.bottom = above ? innerHeight - box.top + 5 + 'px' : 'auto';
+      panel.style.maxHeight = Math.max(box.top, innerHeight - box.bottom) - 16 + 'px';
+      panel.style.left = 'clamp(8px,' + box.left + 'px,100vw - var(--panel-width) - 8px)';
+    };
   }
-  narrow.addEventListener('change', placeNotePanel);
 
   function noteDescription(item) {
     if (isProtected(item)) return protectionLabel;
     return item.text.trim() || ($('taskText').value.trim() ? '共用 · ' + $('taskText').value.trim() : '待填修改要求');
   }
 
-  $('fineTune').onclick = () => {
-    const expand = $('angleField').hidden;
-    $('fineTune').setAttribute('aria-expanded', String(expand));
-    $('angleField').hidden = !expand;
-    if (expand) $('angleField').scrollIntoView({ block: 'nearest' });
-  };
   $('returnNote').onclick = () => openNote(0, true);
-  $('summaryToggle').onclick = () => {
-    const expand = $('notes').hidden;
-    $('summaryToggle').setAttribute('aria-expanded', String(expand));
-    $('notes').hidden = !expand;
-    if (!expand) highlight(null);
-  };
 
   function highlight(index) {
     highlighted = index;
@@ -1597,6 +1598,8 @@
     highlighted = null;
     paintMarkers();
     const notes = $('notes');
+    if (notes.matches(':popover-open')) notes.hidePopover();
+    if ($('notePanel').matches(':popover-open')) $('notePanel').hidePopover();
     notes.replaceChildren();
     annotations.forEach((item, index) => {
       const entry = document.createElement('li');
@@ -1618,16 +1621,23 @@
     });
     const item = annotations[selected];
     const multi = annotations.length > 1;
-    $('noteCount').textContent = '批注 ' + annotations.length + ' 处';
+    $('noteCount').textContent = item ? (selected + 1) + ' / ' + annotations.length : '批注 ' + annotations.length + ' 处';
+    $('summaryToggle').setAttribute('aria-label', item ? '当前批注 ' + (selected + 1) + '，共 ' + annotations.length + ' 处，查看列表' : '查看全部批注');
     $('summaryToggle').hidden = !multi;
-    if (!multi) $('summaryToggle').setAttribute('aria-expanded', 'false');
-    notes.hidden = !multi || $('summaryToggle').getAttribute('aria-expanded') !== 'true';
+    $('summaryToggle').title = item ? '当前第 ' + (selected + 1) + ' 处，共 ' + annotations.length + ' 处。查看全部批注' : '查看全部批注';
+    $('noteNav').toggleAttribute('data-selected', Boolean(item));
+    $('noteNav').toggleAttribute('data-multi', multi);
+    $('noteNav').toggleAttribute('data-protected', isProtected(item));
+    $('adjustNote').hidden = !item;
+    $('adjustNote').title = item ? '调整第 ' + (selected + 1) + ' 处或删除选区' : '';
+    const slot = item ? $('noteSize') : $('canvasSize');
+    if ($('sizeField').parentElement !== slot) slot.append($('sizeField'));
     $('sharedSummary').hidden = !item || !$('taskText').value.trim();
     $('sharedSummary').textContent = '共用要求 · ' + $('taskText').value.trim();
     $('taskPanel').hidden = Boolean(item);
     $('taskLabel').textContent = annotations.length ? '共用要求（选填）' : '整图要求';
-    $('taskText').placeholder = annotations.length ? '所有修改处都要遵守的要求' : '写下整图要求，或按 / 选提示词';
-    $('notePanel').hidden = $('noteInput').hidden = !item;
+    $('taskText').placeholder = annotations.length ? '共用要求，应用到所有修改处' : '写下整图要求，或按 / 选提示词';
+    $('noteInput').hidden = !item;
     $('sheet').toggleAttribute('data-protect', isProtected(item));
     $('toggleRole').hidden = item?.tool !== 'rectangle' || wholeImage(item);
     $('toggleRole').textContent = isProtected(item) ? '改为修改' : '设为保护';
@@ -1637,23 +1647,24 @@
     $('reverse').hidden = item?.tool !== 'arrow';
     if (item?.tool !== 'brush' && ['erase', 'moveBrush'].includes(drawingTool)) selectTool('brush');
     $('moveBrush').hidden = item?.tool !== 'brush';
-    $('doneNote').textContent = item?.tool === 'brush' ? '另起一处' : '共用要求';
+    $('doneLabel').textContent = item?.tool === 'brush' ? '另起' : '共用';
+    $('doneDetail').textContent = item?.tool === 'brush' ? '一处' : '要求';
+    $('doneNote').title = item?.tool === 'brush' ? '另起一处涂选' : '填写共用要求';
+    $('doneNote').hidden = !item || (item.tool !== 'brush' && !$('sharedSummary').hidden);
     if (item) {
       $('noteLabel').textContent = wholeImage(item) ? '整图修改说明' : '区域 ' + (selected + 1) + ' 的修改说明';
-      $('noteText').value = isProtected(item) ? protectionLabel : item.text;
+      $('noteText').value = isProtected(item) ? (annotations.every(isProtected) ? '已保护，请再框出要修改的地方' : protectionLabel) : item.text;
       $('noteText').placeholder = annotations.length > 1 ? '第 ' + (selected + 1) + ' 处想怎么改？' : '这处想怎么改？';
     }
     paintHandles(item);
     positionMarkers();
     syncSize();
-    placeNotePanel();
     controls();
     drawOverlay();
   }
 
   function openNote(index, center = false, focus = true) {
     if (busy) return;
-    if (selected !== index) $('fineTune').setAttribute('aria-expanded', 'false');
     selected = index;
     const item = annotations[index];
     noteEditing = false;
@@ -1709,6 +1720,7 @@
   };
   $('sharedSummary').onclick = () => { openNote(null); $('taskText').focus(); };
   $('moveBrush').onclick = () => {
+    $('notePanel').hidePopover();
     selectTool(drawingTool === 'moveBrush' ? 'brush' : 'moveBrush');
     viewport.focus({ preventScroll: true });
   };
@@ -1935,7 +1947,7 @@
       return;
     }
     if (view === 'editor' && selected !== null && event.key === 'Escape' && !event.isComposing &&
-      !document.querySelector('dialog[open]') && !moreMenu.matches(':popover-open')) {
+      !document.querySelector('dialog[open]') && !document.querySelector(':popover-open')) {
       event.preventDefault();
       openNote(null);
       viewport.focus({ preventScroll: true });
