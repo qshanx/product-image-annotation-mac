@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.25';
+  const version = '0.4.26';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
