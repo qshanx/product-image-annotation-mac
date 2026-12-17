@@ -19,6 +19,9 @@ const fromHost = path.relative(path.join(dataHome, 'plugins', 'data', 'agent-plu
 const home = process.env.CODEX_HOME || (fromHost ? dataHome : path.join(homedir(), '.codex'));
 const cache = path.join(home, 'plugins', 'cache', market, name);
 const folder = path.dirname(fileURLToPath(import.meta.url));
+// The service keeps running after Codex retires its directory during a canvas swap.
+const { version: serviceVersion } = JSON.parse(await readFile(path.join(folder, 'plugin.json'), 'utf8'));
+let checkedVersion;
 let status = 'unknown';
 let connected = false;
 let nextCheck = 0;
@@ -93,14 +96,15 @@ async function refresh(version) {
 }
 
 export function checkForUpdate(version, manual = false) {
-  if (status === 'checking' || (!manual && Date.now() < nextCheck)) return;
-  if (path.relative(path.join(cache, version), folder) !== '') return;
+  if (status === 'checking' || (!manual && checkedVersion === version && Date.now() < nextCheck)) return;
+  if (path.relative(path.join(cache, serviceVersion), folder) !== '') return;
+  checkedVersion = version;
   status = 'checking';
   connected = false;
   void refresh(version).then(value => { status = value; }, () => {
     status = connected ? 'offline' : 'unavailable';
   }).finally(() => {
-    nextCheck = Date.now() + (status === 'current' || status === 'pending' ? 60 : 5) * 60000;
+    nextCheck = Date.now() + (status === 'current' || status === 'pending' ? 10 : 5) * 60000;
   });
 }
 
