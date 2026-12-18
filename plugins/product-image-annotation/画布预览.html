@@ -365,7 +365,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   #editor #primary{padding-inline:9px;font-size:12px}
   #editor #primary svg{display:none}
 }
-/* Keep the image full width and fit all six tools above it. */
+/* Keep the image full width and fit the tools above it. */
 #editBoard{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
 #editTools{flex:1;min-width:0;container-type:inline-size}
 #toolGroup{flex:1;max-width:420px;gap:2px;padding:2px;background:var(--shelf);border-radius:10px}
@@ -484,6 +484,29 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 @media(pointer:coarse){
   #editor #composer textarea{font-size:16px}
 }
+#batch {width:min(530px,calc(100% - 20px));padding:16px}
+#batchGrid,#batchHistory {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+#batchHistory {grid-template-columns:repeat(4,minmax(0,1fr));max-height:160px;overflow:auto;margin-bottom:12px}
+#batchHistory img {width:100%;height:64px;object-fit:contain}
+#batchHistory button {padding:2px}
+#batchHistory button[aria-pressed=true]{border-color:var(--ring);background:var(--active)}
+#batchGrid figure {margin:0;min-width:0;position:relative}
+#batchGrid canvas {width:100%;aspect-ratio:1;display:block;cursor:crosshair;border-radius:10px;background:var(--shelf);outline:1px solid var(--line)}
+#batchGrid figcaption,.batchActions,#batchBar {display:flex;align-items:center;gap:4px;justify-content:space-between}
+#batchGrid figcaption button,#batchBar button,.batchActions button:not(.primary) {color:var(--accent);font-size:12px;padding:4px 7px;min-height:32px}
+#batchGrid figcaption button[aria-pressed=true],#batchBar [aria-current=true]{background:var(--active);font-weight:600}
+#batchGrid .removeBatch{position:absolute;right:3px;top:3px;padding:0;min-height:26px;width:26px;background:var(--paper);border:1px solid var(--line);border-radius:50%}
+#batchText{width:100%;margin-top:6px;resize:vertical}
+.batchActions {margin:9px 0;flex-wrap:wrap}
+#batchHint {flex:1;min-width:90px}
+#batchHint[data-error],#quality[data-warning]{color:var(--error)}
+#batchBar {justify-content:flex-start;overflow:auto;white-space:nowrap;margin:4px 0}
+#quality {font-size:12px;color:var(--muted);padding:5px 2px}
+#quality summary {color:inherit;cursor:pointer;font-weight:600}
+#beginBatch{display:block;margin:12px auto;color:var(--accent)}
+#toolGroup {max-width:496px}
+@container (max-width:510px){#toolGroup svg{display:none}}
+@media(max-width:400px){#toolGroup button{font-size:11px}}
 </style>
 </head>
 <body>
@@ -496,6 +519,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
     <div class="toolbar" id="editTools" hidden aria-label="画布工具">
       <div id="toolGroup" class="group draw-tools" role="group" aria-label="选区工具">
         <button type="button" data-tool="rectangle" aria-pressed="true" title="拖出矩形，可移动、缩放和旋转"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9V5a2 2 0 0 1 2-2h4M15 3h4a2 2 0 0 1 2 2v4M21 15v4a2 2 0 0 1-2 2h-4M9 21H5a2 2 0 0 1-2-2v-4M12 3h.01M12 21h.01M3 12h.01M21 12h.01"/></svg><span>框选</span></button>
+        <button type="button" data-tool="smart" aria-pressed="false" title="点选商品主体，再用涂选或擦除微调"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 21l-1-3L15 5l4 4L6 22zM12 8l4 4M6 1v6M3 4h6M20 14v6M17 17h6"/></svg>智能</button>
         <button type="button" data-tool="protect" aria-pressed="false" title="拖框保护，和修改区重叠时优先保留"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 20 6v5c0 5-3.6 8.2-8 10.5C7.6 19.2 4 16 4 11V6zM8.5 11.7 11 14l4.8-5"/></svg><span>保护</span></button>
         <button type="button" data-tool="brush" aria-pressed="false" title="沿不规则轮廓涂抹，只改涂过的地方"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.3 14.7 7 12.2 17.5 3a2.5 2.5 0 0 1 3.5 3.5L11.8 17zM7 12.2c-5.2 0-2.3 5.7-5.2 7.8 4.8 1.7 9.5 1.1 10-3M14 6.1l3.9 3.9"/></svg><span>涂选</span></button>
         <button type="button" data-tool="erase" aria-pressed="false" title="擦掉当前涂选多出的部分"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 16-1-1a2 2 0 0 1 0-2.8l9-9a2 2 0 0 1 2.8 0l6 6a2 2 0 0 1 0 2.8L12 21H9zM7 8.5l8.5 8.6M10 21h11"/></svg><span>擦除</span></button>
@@ -547,10 +571,11 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 <main>
   <div id="updateResult" role="status" aria-atomic="true"></div>
   <p id="notice" class="notice" role="status" hidden></p>
-  <input type="file" id="upload" accept="image/png,image/jpeg,image/webp" hidden>
+  <input type="file" id="upload" multiple accept="image/png,image/jpeg,image/webp" hidden>
   <input type="file" id="referenceUpload" multiple accept="image/png,image/jpeg,image/webp" hidden>
   <section id="empty" aria-label="打开商品图">
-    <button type="button" id="drop" class="empty"><svg aria-hidden="true" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="30" height="27" rx="6"/><circle cx="13" cy="16" r="2.5"/><path d="M5 29l8-7 5 4 9-10 7 7"/><circle cx="32" cy="30" r="8" fill="var(--accent)" stroke="var(--shelf)"/><path d="M28.5 30h7M32 26.5v7" stroke="var(--on-accent)"/></svg><strong>拖入商品图</strong><span>也可以点击选图，或直接粘贴</span><small class="small">PNG、JPG、WebP · 8 MB 以内</small></button>
+    <button type="button" id="drop" class="empty"><svg aria-hidden="true" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="30" height="27" rx="6"/><circle cx="13" cy="16" r="2.5"/><path d="M5 29l8-7 5 4 9-10 7 7"/><circle cx="32" cy="30" r="8" fill="var(--accent)" stroke="var(--shelf)"/><path d="M28.5 30h7M32 26.5v7" stroke="var(--on-accent)"/></svg><strong>拖入商品图</strong><span>也可以点击选图，或直接粘贴</span><small class="small">PNG、JPG、WebP · 8 MB 以内 · 可多选</small></button>
+    <button id="beginBatch" class="outline" hidden>批量修图</button>
   </section>
   <canvas id="lens" hidden aria-hidden="true" width="264" height="264"></canvas>
   <section id="editor" aria-label="标注商品图" hidden>
@@ -627,6 +652,8 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
     </div>
   </section>
   <section id="run" hidden aria-label="修图结果">
+    <nav id="batchBar" aria-label="同批商品" hidden></nav>
+    <details id="quality" hidden><summary id="qualityTitle"></summary><span id="qualityDetails"></span></details>
     <div id="exportMessage" hidden>
       <button id="closeExport" type="button" aria-label="收起保存结果">×</button>
       <strong id="exportStatus" role="status"></strong><span id="exportPath" class="small"></span>
@@ -730,6 +757,19 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   <h2 id="replaceTitle">换一张图片</h2>
   <p class="notice">当前对话有一份未发送的草稿。换图会替换这份草稿。</p>
   <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>保留当前图</button><button class="primary" value="replace">换图</button></form>
+</dialog>
+<dialog id="batch" aria-labelledby="batchHeading">
+  <div class="dialog-head"><h2 id="batchHeading">批量修图</h2><button id="batchClose" aria-label="关闭批量修图">×</button></div>
+  <p class="small">2–4 张共用一句要求。点图选主体，点「整图」取消。</p>
+  <div id="batchGrid"></div>
+  <div class="batchActions"><button id="batchAdd" class="outline">＋ 添加商品图</button>
+    <input type="file" id="batchFiles" multiple accept="image/png,image/jpeg,image/webp" hidden>
+    <button id="recentPhotos">从修图记录选</button></div>
+  <div id="batchHistory" hidden></div>
+  <label for="batchText">每张都要怎么改？</label>
+  <textarea rows="2" maxlength="500" id="batchText" placeholder="例如，保留商品材质和光影，主体改成墨绿色"></textarea>
+  <div class="batchActions"><span id="batchHint" class="small" role="status"></span>
+    <button id="batchSend" class="primary" disabled>批量发送</button></div>
 </dialog>
 <script src="./annotation.js" defer></script>
 </body>

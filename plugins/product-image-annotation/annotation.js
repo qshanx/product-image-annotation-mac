@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.27';
+  const version = '0.4.29';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -32,6 +32,7 @@
   }
   function dispose() {
     lifecycle.abort();
+    clearTimeout(batchTimer);
     for (const observer of observers) observer.disconnect();
     clearTimeout(versionTimer);
     clearTimeout(saveTimer);
@@ -130,6 +131,7 @@
   }
   versionButton.addEventListener('click', async event => {
     if (!targetVersion) return;
+    if (photos.length || batch.open) {event.preventDefault();notice('请先完成批量修图或移除待发图片。');return;}
     event.preventDefault();
     if (switching) return;
     if (busy || composing || gesture || adjustment || pan || pinch || importing || pendingReferences ||
@@ -261,6 +263,7 @@
     failed: ['本次未完成', '可恢复原批注，调整后再发。'],
   };
   const hints = {
+    smart: '点商品内部选主体，再用涂选或擦除微调。',
     rectangle: '拖出选框，松手后直接输入要求。',
     protect: '框住不想动的部分，重叠区域优先保护。',
     brush: '连续涂选，写一次要求。可用「擦除」修边。',
@@ -349,6 +352,8 @@
     $('undo').disabled = busy || !undoStack.length;
     $('redo').disabled = busy || !redoStack.length;
     $('whole').disabled = busy || !!annotations.length;
+    $('beginBatch').hidden=!connected;
+    $('beginBatch').textContent=photos.length?'继续批量修图 · '+photos.length+' 张':'批量修图';
     $('historyButton').disabled = busy || transmitting || !connected;
     $('newImage').hidden = view === 'empty';
     $('newImage').disabled = busy || transmitting || pendingReferences > 0 || Boolean(gesture || adjustment || pan || touchTransform) || (embedded && !connected);
@@ -380,7 +385,7 @@
     $('fileName').textContent = image ? image.name + ' · ' + image.width + ' × ' + image.height : '';
     $('fileName').title = $('fileName').textContent;
     $('fileName').parentElement.title = $('fileName').textContent;
-    if (view !== 'run') clearTimeout(pollTimer);
+    if (view !== 'run') { clearTimeout(pollTimer); clearTimeout(batchTimer); }
     controls();
   }
 
@@ -554,8 +559,8 @@
   }
 
   async function choose(files) {
-    if (busy || transmitting || !files.length) return;
-    if (files.length !== 1) return notice('请一次拖入一张商品图。', true);
+    if (busy || transmitting || !files.length || batch.open) return;
+    if (files.length !== 1) return connected ? openBatch(files) : notice('批量修图需在 Codex 打开。',true);
     const generation = ++change;
     try {
       ++importing;
@@ -815,10 +820,11 @@
     if (!filesDragged(event)) return;
     event.preventDefault();
     document.body.removeAttribute('data-drag');
-    void choose([...event.dataTransfer.files]);
+    if(batch.open) void addBatch([...event.dataTransfer.files]);
+    else void choose([...event.dataTransfer.files]);
   });
   listen(window, 'paste', event => {
-    if (event.target.closest?.('dialog') && !referenceDialog.open) return;
+    if (event.target.closest?.('dialog') && !referenceDialog.open && !batch.open) return;
     const data = event.clipboardData;
     const files = [...(data?.files ?? [])].filter(file => !file.type || file.type.startsWith('image/'));
     if (!files.length) {
@@ -838,7 +844,8 @@
       return;
     }
     event.preventDefault();
-    if (view === 'editor' && photo) addReferences(files, editingRef);
+    if (batch.open) void addBatch(files);
+    else if (view === 'editor' && photo) addReferences(files, editingRef);
     else if (view === 'empty') void choose(files);
     else if (view === 'run') notice('请先点「修改原批注」或「重新框选」，再粘贴参考图。');
   });
@@ -1036,6 +1043,77 @@
 
   // Composite each selection separately. A cutout must never erase a neighbouring annotation.
   const brushLayer = document.createElement('canvas');
+  // Convert a connected foreground component into editable horizontal brush runs.
+  // Keeping the existing shape means the eraser, protection, undo and MCP masks all agree.
+  function smartRegion(image, seed) {
+    const scale = Math.min(1, 512 / Math.max(image.naturalWidth, image.naturalHeight));
+    const w = Math.round(image.naturalWidth * scale), h = Math.round(image.naturalHeight * scale);
+    if (w < 8 || h < 8) throw Error('图片过窄，请改用框选。');
+    const work = document.createElement('canvas');
+    work.width = w;
+    work.height = h;
+    const ctx = work.getContext('2d');
+    ctx.drawImage(image, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const color = i => [0,1,2,3].map(c => data[4*i+c]);
+    const edge = [];
+    for (let x=0; x<w; x++) edge.push(color(x),color((h-1)*w+x));
+    for (let y=1; y<h-1; y++) edge.push(color(y*w),color(y*w+w-1));
+    const bg = [0,1,2,3].map(c => edge.map(p=>p[c]).sort((a,b)=>a-b)[edge.length>>1]);
+    const dist = (i,ref) => Math.max(Math.abs(data[4*i]-ref[0]),Math.abs(data[4*i+1]-ref[1]),Math.abs(data[4*i+2]-ref[2]));
+    const flat = bg[3] < 32 || edge.filter(p=>p.every((v,c)=>Math.abs(v-bg[c])<26)).length > edge.length*.76;
+    if (!flat && !seed) throw Error('背景较复杂，请点选商品或选择整图。');
+    const start = seed && Math.min(h-1,Math.floor(seed[1]*h))*w + Math.min(w-1,Math.floor(seed[0]*w));
+    const ref = seed && color(start);
+    const mask = new Uint8Array(w*h);
+    for (let i=0; i<mask.length; i++) {
+      mask[i] = data[4*i+3] > 45 && (flat ? bg[3]<32 || dist(i,bg)>33 : dist(i,ref)<48);
+    }
+    const queue = new Int32Array(w*h);
+    let largest = [];
+    function flood(i) {
+      let end=0;
+      function visit(j) { if (mask[j]) { mask[j]=0; queue[end++]=j; } }
+      visit(i);
+      for (let k=0; k<end; k++) {
+        const j = queue[k];
+        if (j%w) visit(j-1);
+        if (j%w<w-1) visit(j+1);
+        if (j>=w) visit(j-w);
+        if (j+w<w*h) visit(j+w);
+      }
+      if (end>largest.length) largest = queue.slice(0,end);
+    }
+    if (seed) flood(start);
+    else for (let i=0; i<mask.length; i++) if (mask[i]) flood(i);
+    if (largest.length < Math.max(12,seed ? 0 : w*h*.01) || largest.length > w*h*.94)
+      throw Error('轮廓不明确，请点击商品内部，或改用框选。');
+    mask.fill(0);
+    for (const i of largest) mask[i]=1;
+    const lines = [];
+    const unit = n => Math.round(n*100000)/100000;
+    for (let y=0; y<h; y++) {
+      for (let x=0; x<w; x++) {
+        if (!mask[y*w+x]) continue;
+        const left=x;
+        while (x+1<w && mask[y*w+x+1]) x++;
+        const v=unit((y+.5)/h);
+        lines.push({points:[[unit((left+.5)/w),v],[unit((x+.5)/w),v]],diameter:unit(1.23/w),erase:false});
+      }
+    }
+    if (lines.length>3200) throw Error('轮廓太复杂，请改用框选。');
+    const [first,...strokes]=lines;
+    return {tool:'brush',scanRows:lines.length,scanHeight:h,points:first.points,diameter:first.diameter,strokes,text:''};
+  }
+
+  function pickSubject(event) {
+    try {
+      const region = smartRegion($('photo'),imagePoint(event));
+      if (JSON.stringify([...annotations,region]).length>440000) throw Error('选区过多，请减少笔画。');
+      addNote(region);
+    } catch (error) { notice(error.message,true); }
+  }
+
   function drawRegion(target, region, live, active = false) {
     if (region.tool !== 'brush') return drawShape(target, region);
     const { width, height } = target.canvas;
@@ -1049,8 +1127,26 @@
       layer.globalCompositeOperation = line.erase ? 'destination-out' : 'source-over';
       drawShape(layer, line);
     };
-    stroke(region);
-    region.strokes?.forEach(stroke);
+    // Fill adjacent scanlines on a shared pixel grid to avoid translucent stripes.
+    if(region.scanRows) {
+      layer.globalCompositeOperation='source-over';
+      const rows=[region,...(region.strokes||[])];
+      const grid=region.scanHeight || Math.round(1.23*height/(region.diameter*width));
+      const dy=height/grid;
+      const origin=region.points[0][1]*height;
+      for (const line of rows.slice(0,region.scanRows)) {
+        const [[x,y],[end]]=line.points;
+        // Quantise a shared boundary once, including after a drag or a resize.
+        const row=Math.round((y*height-origin)/dy);
+        const boundary=n=>Math.round(origin+(n-.5)*dy);
+        const top=boundary(row);
+        layer.fillRect(x*width-dy/2,top,(end-x)*width+dy,boundary(row+1)-top);
+      }
+      rows.slice(region.scanRows).forEach(stroke);
+    } else {
+      stroke(region);
+      region.strokes?.forEach(stroke);
+    }
     if (live) stroke(live);
     if (!overlay && region.strokes?.some(line => line.erase)) {
       const pixels = layer.getImageData(0, 0, width, height).data;
@@ -1840,6 +1936,7 @@
 
   canvas.addEventListener('pointerdown', event => {
     if (busy || gesture || adjustment || touchTransform || event.button !== 0 || drawingTool === 'pan') return;
+    if (drawingTool === 'smart') return pickSubject(event);
     if (drawingTool === 'moveBrush') return beginHandle(event, annotations[selected], 0);
     const index = hitRectangle(event);
     if (index !== -1) {
@@ -2052,6 +2149,16 @@
     const target = mask.getContext('2d');
     target.strokeStyle = target.fillStyle = '#fff';
     items.filter(item => !isProtected(item)).forEach(item => drawRegion(target, item));
+    if (items.length===1 && items[0].scanRows && !items[0].strokes?.some(s=>s.erase)) {
+      const pixels=target.getImageData(0,0,mask.width,mask.height).data;
+      let before=0,prev=0;
+      for(let y=0;y<mask.height;y++) {
+        let filled=0;
+        for(let x=0;x<mask.width;x++) if(pixels[(y*mask.width+x)*4+3])filled++;
+        if(!prev && Math.min(before,filled)>5) throw Error('智能选区出现断行，请重新选择主体。');
+        before=prev;prev=filled;
+      }
+    }
     const blob = await new Promise(resolve => mask.toBlob(resolve, 'image/png'));
     if (!blob || blob.size > maxBytes) throw new Error('选区保存失败，请减少选区复杂度再试。');
     return encoded(await readImage(blob));
@@ -2240,7 +2347,231 @@
     pollTimer = setTimeout(refreshRecord, record?.status === 'prepared' ? 2500 : 1200);
   }
 
+  const batch = $('batch');
+  let photos = [], batchLocked = false, batchLoading = false;
+  function batchMessage(text, error=false) {
+    $('batchHint').textContent = text;
+    $('batchHint').toggleAttribute('data-error',error);
+  }
+  function batchState() {
+    const count=photos.length;
+    const locked=batchLoading || batchLocked;
+    $('batchSend').disabled=locked || !connected || count<2 || !$('batchText').value.trim();
+    $('batchSend').textContent=batchLocked?'发送中…':count>1?'发送 '+count+' 张':'批量发送';
+    $('batchClose').disabled=locked;
+    $('batchAdd').disabled=locked || count>=4;
+    $('batchText').disabled=locked;
+    $('recentPhotos').disabled=locked;
+    $('batchGrid').inert=$('batchHistory').inert=locked;
+    for (const b of $('batchHistory').children) b.setAttribute('aria-pressed',String(photos.some(p=>p.from?.id===b.dataset.id)));
+  }
+  function batchButton(text,title,fn) {
+    const b=document.createElement('button');
+    b.type='button';
+    b.textContent=text;
+    b.title=title;
+    b.setAttribute('aria-label',title);
+    b.onclick=fn;
+    return b;
+  }
+  function renderBatch() {
+    $('batchGrid').replaceChildren(...photos.map((p,i)=>{
+      const frame=document.createElement('figure');
+      const preview=document.createElement('canvas');
+      const width=preview.width=preview.height=480;
+      const ctx=preview.getContext('2d');
+      const factor=width/Math.max(p.width,p.height);
+      const w=Math.round(p.width*factor),h=Math.round(p.height*factor);
+      const left=(width-w)/2,top=(width-h)/2;
+      ctx.drawImage(p.img,left,top,w,h);
+      if (p.region) {
+        const layer=document.createElement('canvas');
+        layer.width=w; layer.height=h;
+        drawRegion(layer.getContext('2d'),p.region);
+        const tint=layer.getContext('2d');
+        tint.globalCompositeOperation='source-in';
+        tint.fillStyle='rgba(0,205,151,.40)';
+        tint.fillRect(0,0,w,h);
+        ctx.drawImage(layer,left,top);
+      }
+      const name='第 '+(i+1)+' 张';
+      preview.setAttribute('aria-label',name+' '+p.name);
+      function select(seed) {
+        try {
+          p.region=smartRegion(p.img,seed);
+          renderBatch();
+        } catch(e){batchMessage(e.message,true);}
+      }
+      preview.onclick=e=>{
+        const x=(e.offsetX*width/preview.clientWidth-left)/w, y=(e.offsetY*width/preview.clientHeight-top)/h;
+        if (x>=0 && y>=0 && x<1 && y<1) select([x,y]);
+      };
+      const actions=document.createElement('figcaption');
+      const smart=batchButton('选主体',name+'选主体',()=>select());
+      const whole=batchButton('整图',name+'整图',()=>{p.region=null;renderBatch();});
+      smart.setAttribute('aria-pressed',String(!!p.region));
+      whole.setAttribute('aria-pressed',String(!p.region));
+      actions.append(String(i+1),smart,whole);
+      const remove=batchButton('×','移除'+name,()=>{photos.splice(i,1);renderBatch();});
+      remove.className='removeBatch';
+      frame.append(preview,remove,actions);
+      return frame;
+    }));
+    batchMessage(photos.length<2?'再添加 '+(2-photos.length)+' 张商品图':'绿色为修改范围，未选则修改整图');
+    batchState();
+  }
+  async function addBatch(inputs) {
+    if(batchLoading || batchLocked || !inputs.length) return;
+    if(photos.length+inputs.length>4) return batchMessage('每批最多 4 张，请分批添加。',true);
+    batchLoading=true; batchState();
+    try {
+      const next=[];
+      for(const item of inputs) {
+        const p=item instanceof File?await localPhoto(item):item;
+        const img=new Image();
+        img.src=p.url;
+        await img.decode();
+        next.push({...p,img});
+      }
+      photos.push(...next);
+      renderBatch();
+    } catch(e){batchMessage(e.message,true);}
+    finally {batchLoading=false;batchState();}
+  }
+  async function openBatch(files=[]) {
+    if (busy || transmitting || batch.open || !connected || pendingReferences) return;
+    if (view==='editor') {
+      await flushDraft();
+      if ($('saveStatus').hasAttribute('data-error')) return notice('请先保存草稿。',true);
+    }
+    $('batchHistory').hidden=true;
+    batch.showModal();
+    renderBatch();
+    await addBatch(files);
+  }
+  $('beginBatch').onclick=()=>openBatch();
+  $('batchClose').onclick=()=>batch.close();
+  batch.onclose=()=>{controls();$('batchHistory').replaceChildren();};
+  batch.oncancel=e=>{if(batchLocked || batchLoading)e.preventDefault();};
+  $('batchText').oninput=batchState;
+  $('batchAdd').onclick=fileInput('batchFiles',addBatch);
+  $('recentPhotos').onclick=async()=>{
+    const list=$('batchHistory');
+    if(!list.hidden){list.hidden=true;return;}
+    list.replaceChildren();
+    list.hidden=false;
+    const marker=document.createElement('span');
+    marker.textContent='读取中…';
+    list.append(marker);
+    try {
+      const {jobs}=await getJob();
+      if(!marker.isConnected)return;
+      if(!jobs.length){marker.textContent='暂无记录';return;}
+      for(const job of jobs) {
+        if(!marker.isConnected || list.hidden || !batch.open) return;
+        const url=await preview(job.id,'source');
+        const image=new Image();
+        image.src=url;
+        image.alt=job.name;
+        const b=batchButton('','原图 '+job.name+' '+job.id.slice(0,6),()=>{
+          const index=photos.findIndex(p=>p.from?.id===job.id);
+          if(index>=0){photos.splice(index,1);renderBatch();}
+          else void addBatch([{name:job.name,width:job.width,height:job.height,url,from:{id:job.id,asset:'source'}}]);
+        });
+        b.dataset.id=job.id;
+        b.append(image);list.append(b);batchState();
+      }
+    } catch(e){batchMessage(e.message,true);}
+    finally {if(list.children.length>1)marker.remove();}
+  };
+
+  // One active conversation message carries all claimed orders. Never retry an uncertain dispatch.
+  $('batchSend').onclick=async()=>{
+    if(batchLocked || batchLoading || $('batchSend').disabled) return;
+    const instruction=$('batchText').value.trim();
+    batchLocked=true;batchState();
+    const ids=photos.map(p=>p.id??=randomId());
+    const prepared=[];
+
+    let attempted=false;
+    try {
+      for (const [i,p] of photos.entries()) {
+        batchMessage('正在保存第 '+(i+1)+' 张…');
+        const note=p.region || {tool:'rectangle',points:[[0,0],[1,1]],text:''};
+        const args={id:ids[i],name:p.name,instruction,annotations:JSON.stringify([{...note,batchIds:ids}])};
+        if(p.from)args.from=p.from;else args.source=encoded(p.url);
+        if(p.region)args.mask=await exportMask([note],p);
+        const saved=(await callTool('prepare_product_image_edit',args,45000)).structuredContent;
+        if(saved?.id!==ids[i] || saved.status!=='prepared') throw Error('请到修图记录核对已有单据。');
+        prepared.push(saved.id);
+      }
+      for (const id of ids) {
+        const job=(await callTool('claim_product_image_edit_send',{id})).structuredContent;
+        if (!job?.send || job.id!==id) throw Error('投递状态有变化，请到修图记录核对。');
+
+      }
+      const text=['请批量修改以下 '+ids.length+' 张商品图。共用要求：'+instruction,
+        ...ids.map((id,i)=>'第 '+(i+1)+' 张标注单 '+id),
+        '逐单调用 read_product_image_edit，分别用各单干净底图调用内置 ImageGen 各生成一张，勿拼图。检查商品结构、材质、文字和边缘后逐单调用 finish_product_image_edit，返回各自下载链接。已有终稿跳过，失败单调用 set_product_image_edit_status 标记 failed，继续其他单。'].join('\n');
+      attempted=true;
+      const response=await request('ui/message',{role:'user',content:[{type:'text',text}],_meta:{'openai/message':{target:'active',send:true}}});
+      if(response?.isError){attempted=false;throw Error('对话未接收批量请求。');}
+      if(!response)throw Error('投递未确认，请先核对当前对话。');
+      await Promise.allSettled(ids.map(id=>setStatus(id,'submitted')));
+      photos=[];$('batchText').value='';$('batchGrid').replaceChildren();batch.close();
+      await showRecord(ids[0]);
+    } catch(e){
+      if(!attempted) {
+        await Promise.allSettled(prepared.map(id=>callTool('set_product_image_edit_status',{id,status:'failed',onlyIfPrepared:true,reason:'批量投递中断，未发往对话。'})));
+        for (const p of photos) delete p.id;
+      } else {
+        photos=[];$('batchText').value='';batch.close();
+        await showRecord(ids[0]);
+        notice('投递未确认，请核对对话和修图记录，不会自动重发。',true);
+      }
+      batchMessage(e.message,true);
+    } finally {batchLocked=false;batchState();}
+  };
+
+  let batchTimer;
+  function batchTabs(job) {
+    clearTimeout(batchTimer);
+    if (view!=='run' || record?.id!==job.id) return;
+    const ids=job.annotations[0]?.batchIds, bar=$('batchBar');
+    bar.replaceChildren();
+    bar.hidden=!Array.isArray(ids) || !ids.includes(job.id) || ids.length>4;
+    if(bar.hidden)return;
+    const watches=[];
+    for(const [i,id] of ids.entries()) {
+      const button=batchButton('第 '+(i+1)+' 张','查看第 '+(i+1)+' 张',async()=>{
+        if(!busy && !transmitting && record?.id!==id)await showRecord(id);
+      });
+      button.setAttribute('aria-current',String(id===job.id));
+      bar.append(button);
+      watches.push(getJob(id).then(item=>{
+        if(button.isConnected)button.textContent=(i+1)+' · '+(item.status==='complete'?'已完成':statuses[item.status]?.[0] || '待核实');
+        return item.status==='processing' || item.status==='submitted';
+      }).catch(()=>{button.textContent=(i+1)+' · 待核实';return false;}));
+    }
+    Promise.all(watches).then(active=>{
+      if(active.some(Boolean) && record?.id===job.id && view==='run' && !document.hidden)
+        batchTimer=setTimeout(()=>batchTabs(job),4000);
+    });
+  }
+
   function renderRecord() {
+    const q=record.quality;
+    $('quality').hidden=record.status!=='complete';
+    $('quality').toggleAttribute('data-warning',!q || !q.visible);
+    $('qualityTitle').textContent=!q?'暂无质检数据 · 请对比原图':!q.visible?'改动较弱 · 请对比原图':
+      q.outside===null?'尺寸一致 · 请复核整图':'尺寸一致 · 选区外未变'+(q.protectedPixels?' · 保护区未变':'');
+    $('qualityDetails').textContent=q ? q.width+' × '+q.height+' · 变化 '+q.changed+' 像素'+
+      (q.outside===null?'':' · 选区外 '+q.outside)+' · 请对比核对文字、材质、边缘及颜色。':'本单没有逐像素检测报告。';
+    if (record.annotations[0]?.batchIds && $('batchBar').dataset.key!==record.id+record.status) {
+      $('batchBar').dataset.key=record.id+record.status;
+      batchTabs(record);
+    }
+
     const [label, details] = statuses[record.status] ?? ['状态待核实', '请刷新状态。'];
     const pendingSend = record.status === 'prepared' && record.dispatchPending;
     const sending = transmitting && record.status === 'prepared';
@@ -2356,6 +2687,9 @@
 
   function displayRecord(next, images) {
     ++change;
+    $('batchBar').hidden=true;
+    $('batchBar').dataset.key='';
+    $('quality').open=false;
     record = next;
     recordImages = images;
     renderReference(images.references, false);

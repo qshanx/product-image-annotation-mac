@@ -22,6 +22,10 @@ export function readAnnotations(value, instruction = '') {
     (item.strokes !== undefined && (item.tool !== 'brush' || !Array.isArray(item.strokes) ||
       item.strokes.some(stroke => !stroke || typeof stroke.erase !== 'boolean' ||
         !unit(stroke.diameter) || !stroke.diameter || !validLine(stroke.points)))) ||
+    (item.scanHeight !== undefined && (!Number.isInteger(item.scanHeight) || item.scanHeight<8 || item.scanHeight>512)) ||
+    (item.scanRows !== undefined && (item.tool!=='brush' || !Number.isInteger(item.scanRows) ||
+      item.scanRows<1 || item.scanRows>1+(item.strokes?.length??0) || item.points.length!==2 ||
+      item.strokes?.slice(0,item.scanRows-1).some(line=>line.points.length!==2 || line.erase))) ||
     (item.tool === 'point' && item.points.length !== 1) ||
     (['rectangle', 'arrow'].includes(item.tool) && item.points.length !== 2) ||
     (item.angle !== undefined && (item.tool !== 'rectangle' || !Number.isInteger(item.angle) || Math.abs(item.angle) > 180)) ||
@@ -234,6 +238,40 @@ function inkCoverage(pixels, base, width, alpha, crop) {
     delta[i] = Math.round(255 * t * t * (3 - 2*t));
   }
   return delta;
+}
+
+export async function assessResult(image, edit, items) {
+  const {width,height}=edit.original.info;
+  const raw=await sharp(image).ensureAlpha().raw().toBuffer({resolveWithObject:true});
+  if (raw.info.width!==width || raw.info.height!==height || raw.info.channels!==4)
+    throw Error('质检发现终稿尺寸异常，请核对本单。');
+  if(edit.alpha && items.length===1 && items[0].scanRows && !items[0].strokes?.some(s=>s.erase)){
+    let before=0,prev=0;
+    for(let y=0;y<height;y++){
+      let filled=0;
+      for(let x=0;x<width;x++) if(edit.alpha[y*width+x])filled++;
+      if(!prev && Math.min(before,filled)>5) throw Error('智能选区出现断行，请重新选择主体。');
+      before=prev;prev=filled;
+    }
+  }
+  const locked=items.some(item=>item.role==='protect')?Buffer.alloc(width*height,255):null;
+  if(locked) excludeProtected(locked,width,height,items);
+  const original=edit.original.data;
+  let changed=0, visible=0, outside=0, protectedChanges=0, protectedPixels=0;
+  for(let i=0;i<width*height;i++){
+    if(locked && !locked[i]) protectedPixels++;
+    const k=4*i;
+    let delta=0;
+    for(let j=k;j<k+4;j++) delta=Math.max(delta,Math.abs(original[j]-raw.data[j]));
+    if(!delta)continue;
+    changed++;
+    if(delta>=16)visible++;
+    if(edit.alpha && !edit.alpha[i]) outside++;
+    if(locked && !locked[i]) protectedChanges++;
+  }
+  if(outside || protectedChanges)throw Error('质检发现选区外或保护区被修改，已拦截这张终稿。');
+  if(!changed)throw Error('质检发现成图没有变化，请核对修改要求。');
+  return {width,height,changed,visible,outside:edit.whole?null:outside,protectedPixels,protectedChanges};
 }
 
 export async function applyLocalEdit(candidate, { original, alpha, crop, whole }, printBase) {
