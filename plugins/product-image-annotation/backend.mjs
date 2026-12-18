@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import sharp from 'sharp';
 import { prompts } from './prompts.mjs';
 import { exportFinal } from './export.mjs';
-import { applyLocalEdit, isWholeImage, maxEditPixels, prepareLocalEdit, readAnnotations, saveEditInputs } from './local-edit.mjs';
+import { assessResult, applyLocalEdit, isWholeImage, maxEditPixels, prepareLocalEdit, readAnnotations, saveEditInputs } from './local-edit.mjs';
 
 const resourceUri = 'ui://product-image-annotation/canvas.html';
 const uiType = 'text/html;profile=mcp-app';
@@ -236,6 +236,7 @@ async function loadJob(id, thread) {
   ]);
   const dimensions = saved ?? await raster(path.join(dir, 'source.png')).metadata();
   return {
+    quality: result && await optional(readJson(path.join(dir, 'quality.json'))),
     dir, saved, result, id, annotations, width: dimensions.width, height: dimensions.height,
     name: saved?.name ?? '商品图',
     referenceName: saved?.referenceName,
@@ -251,7 +252,7 @@ function publicJob(job) {
   const { id, annotations, width, height, name, referenceName, createdAt, status, reason } = job;
   return { id, annotations, previousId: job.saved?.previousId, instruction: job.saved?.instruction, width, height, name, referenceName, createdAt,
     ...(job.references.length && { references: job.references }),
-    status, reason, dispatchPending: job.dispatchPending, downloadInPanel: Boolean(job.result?.size <= maxBytes) };
+    ...(job.quality && { quality:job.quality }), status, reason, dispatchPending: job.dispatchPending, downloadInPanel: Boolean(job.result?.size <= maxBytes) };
 }
 
 function completedEntry(thread, fingerprint) {
@@ -726,12 +727,16 @@ async function finish({ id, candidatePath }, thread) {
     }
   }
   const image = await applyLocalEdit(edited, edit, base);
+  const quality = await assessResult(image, edit, job.annotations);
   const temporary = path.join(job.dir, randomUUID() + '.png');
   try {
     await writeFile(temporary, image, { mode: 0o600, flag: 'wx' });
-    await link(temporary, output).catch(error => {
+    try {
+      await link(temporary, output);
+      await writeCache(path.join(job.dir,'quality.json'),JSON.stringify(quality));
+    } catch(error) {
       if (error.code !== 'EEXIST') throw error;
-    });
+    }
   } finally {
     await rm(temporary, { force: true });
   }
