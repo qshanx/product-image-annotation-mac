@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import sharp from 'sharp';
 import { prompts } from './prompts.mjs';
-import { exportFinal } from './export.mjs';
+import { vectorize } from './vector.mjs';
+import { exportFinal, exportVector } from './export.mjs';
 import { assessResult, applyLocalEdit, isWholeImage, maxEditPixels, prepareLocalEdit, readAnnotations, saveEditInputs } from './local-edit.mjs';
 
 const resourceUri = 'ui://product-image-annotation/canvas.html';
@@ -76,6 +77,13 @@ async function localVersions() {
 }
 
 const tools = [
+  {
+    name: 'vectorize_product_logo',
+    description: '用原图在本机描摹平面标志。仅显式选择导出格式时保存文件。',
+    inputSchema: input({source:string, from:input({id:string,asset:choice('source','result')},['id','asset']), name:string, inks:{type:'array',items:string,maxItems:12},
+      digest:string,format:choice('svg','pdf','eps')}),
+    _meta: appOnly,
+  },
   {
     name: 'product_image_canvas_update',
     description: '切换到本机已安装且通过校验的兼容画布。',
@@ -767,6 +775,21 @@ async function respond({ method, params = {} }) {
       const args = params.arguments ?? {};
       const thread = threadId(params._meta);
       switch (params.name) {
+        case 'vectorize_product_logo': {
+          if (!thread) throw Error('请在当前对话打开画布。');
+          let bytes;
+          if (args.from) {
+            const job=await loadJob(args.from.id, thread);
+            if (!['source','result'].includes(args.from.asset)) throw Error('请选择原图或终稿。');
+            bytes=await readFile(path.join(job.dir,assets[args.from.asset]));
+          } else bytes=decode(args.source);
+          const result=await vectorize(bytes,args.inks,args.format);
+          if (args.from && !args.format) result.originalUrl='data:image/png;base64,'+bytes.toString('base64');
+          if (!args.format) return success('已生成路径预览',result);
+          if (result.digest !== args.digest) throw Error('当前预览已变化，请重新转换。');
+          const file = await exportVector(cleanLabel(args.name), result.bytes, args.format);
+          return success('矢量文件已保存', {path:file, digest:result.digest});
+        }
         case 'product_image_canvas_update': return canvasUpdate(args, thread);
         case 'check_product_image_update':
           checkForUpdate(active.version, args.manual === true);
