@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.29';
+  const version = '0.4.30';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -352,7 +352,7 @@
     $('undo').disabled = busy || !undoStack.length;
     $('redo').disabled = busy || !redoStack.length;
     $('whole').disabled = busy || !!annotations.length;
-    $('beginBatch').hidden=!connected;
+    $('vecCurrent').hidden=$('vecBegin').hidden=$('beginBatch').hidden=!connected;
     $('beginBatch').textContent=photos.length?'继续批量修图 · '+photos.length+' 张':'批量修图';
     $('historyButton').disabled = busy || transmitting || !connected;
     $('newImage').hidden = view === 'empty';
@@ -583,6 +583,132 @@
     });
     return () => field.click();
   }
+
+  const vector = $('vector');
+  const stage = $('vecStage');
+  let sourceLogo, drawing, vectorBusy=false;
+  function vectorMessage(text, error=false) {
+    $('vecMsg').textContent=text;
+    $('vecMsg').toggleAttribute('data-error',error);
+  }
+  function vectorView(mode) {
+    for(const b of $('vecTabs').children)b.setAttribute('aria-pressed',String(mode===b.dataset.mode));
+    $('vecImg').src = mode==='src' ? sourceLogo.url : mode==='svg'
+      ? 'data:image/svg+xml;base64,'+btoa(drawing.svg) : 'data:image/png;base64,'+drawing.diff;
+    const ratio=drawing.changed/drawing.pixels*100;
+    const edited=drawing.inks.some((v,i)=>v!==drawing.original[i]);
+    $('vecCheck').toggleAttribute('data-warning',ratio>3 && !edited);
+    $('vecCheck').textContent= (mode==='diff'?'红色标出通道差值超过 24 的像素。':'')+
+      (edited?'已调色，':'')+'差异占 '+ratio.toFixed(2)+'%。'+(drawing.lossy?'压缩图取色为近似值。':'')+
+      (ratio>3 && !edited?'偏差较大，建议换清晰原图。':'请放大核对细线、尖角和文字。');
+  }
+  function vectorUpdate() {
+    $('vecWork').hidden=false;
+    $('vecPick').hidden=true;
+    $('vecMeta').textContent=drawing.width+' × '+drawing.height+' · '+drawing.inks.length+' 色 · 纯路径';
+    const colors=$('vecColors');
+    colors.replaceChildren();
+    drawing.inks.forEach((ink,i)=>{
+      const label=document.createElement('label');
+      const input=document.createElement('input');
+      input.type='color';
+      input.value=ink;
+      input.setAttribute('aria-label','调整颜色 '+ink);
+      label.title='调整颜色，保留路径';
+      label.append(input,ink);
+      colors.append(label);
+      input.onchange=()=>{
+        const inks=drawing.inks.slice();
+        inks[i]=input.value;
+        input.value=ink;
+        void convertLogo(sourceLogo,inks);
+      };
+    });
+    if(drawing.inks.some((v,i)=>v!==drawing.original[i])) {
+      const reset=document.createElement('button');
+      reset.textContent='还原颜色';
+      reset.onclick=()=>convertLogo(sourceLogo,drawing.original);
+      colors.append(reset);
+    }
+    vectorView('svg');
+  }
+  function vectorLock(lock) {
+    vectorBusy=lock;
+    for (const field of vector.querySelectorAll('button,input,select'))field.disabled=lock;
+  }
+  async function convertLogo(input,inks,format) {
+    if(vectorBusy || !input) return;
+    vectorLock(true);
+    vectorMessage(format?'正在保存…':'正在提取轮廓，核对原图…');
+    try {
+      const logo=input instanceof File ? await localPhoto(input,4000000) : input;
+      const args={name:logo.name,inks,format,digest:format?drawing.digest:undefined};
+      if(logo.from)args.from=logo.from;
+      else args.source=encoded(logo.url);
+      const result=(await callTool('vectorize_product_logo',args,45000)).structuredContent;
+      if(format){
+        vectorMessage('已保存到 '+result.path);
+        return;
+      }
+      if(logo!==sourceLogo){
+        stage.removeAttribute('data-large');
+        $('vecZoom').textContent='放大 4×';
+      }
+      sourceLogo={...logo,url:result.originalUrl || logo.url};
+      drawing=result;
+      vectorUpdate();
+      vectorMessage('');
+    } catch (e) {
+      if (input!==sourceLogo && !format) {
+        drawing=sourceLogo=null;
+        $('vecImg').removeAttribute('src');
+        $('vecWork').hidden=true;
+        $('vecPick').hidden=false;
+      }
+      vectorMessage(e.message,true);
+    } finally { vectorLock(false); }
+  }
+  function vectorFiles(files) {
+    if(files.length!==1)return vectorMessage('请一次选一张 LOGO。',true);
+    void convertLogo(files[0]);
+  }
+  function openVector(input) {
+    if(busy || transmitting || vector.open) return;
+    if(!connected)return notice('请在 Codex 内打开正式画布。',true);
+    moreMenu.hidePopover();
+    $('exportMenu').hidePopover();
+    vectorMessage('');
+    vector.showModal();
+    if(input)void convertLogo(input);
+  }
+  $('vecPick').onclick=$('vecChange').onclick=fileInput('vecFile',vectorFiles);
+  $('vecBegin').onclick=()=>openVector();
+  $('vecCurrent').onclick=()=>openVector(photo);
+  $('vecFinal').onclick=()=>openVector({name:record.name,from:{id:record.id,asset:'result'}});
+  $('vecClose').onclick=()=>vector.close();
+  vector.oncancel=e=>{if(vectorBusy)e.preventDefault();};
+  vector.onclose=()=>{
+    drawing=sourceLogo=null;
+    $('vecImg').removeAttribute('src');
+    $('vecWork').hidden=true;
+    $('vecPick').hidden=false;
+  };
+  for(const b of $('vecTabs').children)b.onclick=()=>vectorView(b.dataset.mode);
+  $('vecFormat').onchange=()=>{ $('vecSave').textContent='保存 '+$('vecFormat').value;vectorMessage(''); };
+  $('vecSave').onclick=()=>convertLogo(sourceLogo,drawing.inks,$('vecFormat').value.toLowerCase());
+  $('vecZoom').onclick=()=>{
+    const large=stage.toggleAttribute('data-large');
+    $('vecZoom').textContent=large?'还原':'放大 4×';
+    stage.scrollLeft=(stage.scrollWidth-stage.clientWidth)/2;
+    stage.scrollTop=(stage.scrollHeight-stage.clientHeight)/2;
+  };
+  stage.onpointerdown=e=>{
+    if(!stage.hasAttribute('data-large') || e.button!==0)return;
+    stage.setPointerCapture(e.pointerId);
+    const x=stage.scrollLeft+e.clientX,y=stage.scrollTop+e.clientY;
+    stage.onpointermove=m=>{stage.scrollLeft=x-m.clientX;stage.scrollTop=y-m.clientY;};
+    stage.onlostpointercapture=()=>{stage.onpointermove=null;};
+  };
 
   const chooseFile = fileInput('upload', choose);
   $('drop').onclick = chooseFile;
@@ -820,11 +946,12 @@
     if (!filesDragged(event)) return;
     event.preventDefault();
     document.body.removeAttribute('data-drag');
-    if(batch.open) void addBatch([...event.dataTransfer.files]);
+    if(vector.open) vectorFiles([...event.dataTransfer.files]);
+    else if(batch.open) void addBatch([...event.dataTransfer.files]);
     else void choose([...event.dataTransfer.files]);
   });
   listen(window, 'paste', event => {
-    if (event.target.closest?.('dialog') && !referenceDialog.open && !batch.open) return;
+    if (event.target.closest?.('dialog') && !referenceDialog.open && !batch.open && !vector.open) return;
     const data = event.clipboardData;
     const files = [...(data?.files ?? [])].filter(file => !file.type || file.type.startsWith('image/'));
     if (!files.length) {
@@ -836,6 +963,7 @@
       }
     }
     if (!files.length) {
+      if (vector.open) return;
       if (view === 'editor' && (/^https?:\/\/\S+$/i.test(data?.getData('text/plain').trim()) ||
           data?.getData('text/uri-list') || /<img\b/i.test(data?.getData('text/html')))) {
         if (!event.target.closest?.('textarea,input')) event.preventDefault();
@@ -844,7 +972,8 @@
       return;
     }
     event.preventDefault();
-    if (batch.open) void addBatch(files);
+    if (vector.open) vectorFiles(files);
+    else if (batch.open) void addBatch(files);
     else if (view === 'editor' && photo) addReferences(files, editingRef);
     else if (view === 'empty') void choose(files);
     else if (view === 'run') notice('请先点「修改原批注」或「重新框选」，再粘贴参考图。');

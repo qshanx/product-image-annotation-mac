@@ -503,7 +503,36 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
 #batchBar {justify-content:flex-start;overflow:auto;white-space:nowrap;margin:4px 0}
 #quality {font-size:12px;color:var(--muted);padding:5px 2px}
 #quality summary {color:inherit;cursor:pointer;font-weight:600}
-#beginBatch{display:block;margin:12px auto;color:var(--accent)}
+.importActions{display:flex;align-items:center;justify-content:center;gap:10px;margin:12px auto}
+.importActions button{color:var(--accent);margin:0}
+#vector{width:min(580px,calc(100% - 16px));max-height:96dvh;padding:14px 18px;overflow:auto}
+#vector h2{font-size:17px}
+#vector button{min-height:34px;line-height:1.3}
+#vector #vecPick{min-height:clamp(210px,48dvh,400px)}
+#vector #vecClose{font:22px/1 sans-serif;color:var(--muted)}
+#vector .dialog-head{margin:0 0 10px}
+.vecRow{display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
+#vecTabs{background:var(--shelf);padding:3px;border-radius:10px;display:flex}
+#vecTabs button,#vecZoom,#vecChange{font-size:13px;padding:5px 11px}
+#vecStage{height:clamp(165px,44dvh,400px);background:repeating-conic-gradient(#f2f4f4 0 25%,white 0 50%) 0 / 18px 18px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:10px;margin:10px 0 4px}
+#vecImg{display:block;width:100%;height:100%;object-fit:contain;max-width:none}
+#vecStage[data-large] img{width:400%;height:400%;cursor:grab;touch-action:none}
+#vecStage[data-large] img:active{cursor:grabbing}
+#vecColors{justify-content:flex-start;gap:6px;margin:5px 0 10px}
+#vecColors label{display:inline-flex;align-items:center;gap:5px;color:var(--ink);font:12px ui-monospace,monospace;cursor:pointer;padding:4px 6px;border:1px solid var(--line);border-radius:7px}
+#vecColors input{cursor:pointer;width:22px;height:22px;padding:0;border:none;background:none}
+#vecColors input::-webkit-color-swatch-wrapper{padding:0}
+#vecColors input::-webkit-color-swatch{border:1px solid #80808050;border-radius:5px}
+#vecColors button{font-size:12px;padding:4px}
+#vecCheck{line-height:1.55}
+.vecBottom{margin-top:13px;border-top:1px solid var(--line);padding-top:12px}
+.vecBottom label{color:var(--muted);font-size:13px}
+#vecFormat{margin-left:4px;background:var(--paper);border:1px solid var(--line);border-radius:7px;color:var(--ink);padding:7px 10px;font-size:14px}
+#vector #vecSave{min-height:38px}
+#vecMsg:not(:empty){padding:9px 0 2px;overflow-wrap:anywhere;color:var(--accent);user-select:text}
+#vecCheck[data-warning],#vecMsg[data-error]{color:var(--error)}
+@media(max-width:430px){#vector{padding:10px}#vecTabs button,#vecZoom{padding-inline:7px}#vecColors label{font-size:11px}}
+
 #toolGroup {max-width:496px}
 @container (max-width:510px){#toolGroup svg{display:none}}
 @media(max-width:400px){#toolGroup button{font-size:11px}}
@@ -532,6 +561,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
         <button type="button" id="moreButton" class="icon-button" title="更多" aria-label="更多" popovertarget="moreMenu"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1"/></svg></button>
       </div>
       <div id="moreMenu" popover aria-label="更多图像操作">
+        <button type="button" id="vecCurrent" hidden>原图转矢量</button>
         <button type="button" id="whole">整图修改</button>
         <button type="button" id="discardDraft" hidden>放弃草稿</button>
         <button type="button" id="replace">换图</button>
@@ -563,6 +593,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   <textarea id="setupText" aria-label="自动更新请求" readonly hidden></textarea>
 </div>
 <div id="exportMenu" popover>
+  <button id="vecFinal" type="button">终稿转矢量</button>
   <button id="saveAs" type="button">另存为…</button>
   <button id="openFinal" type="button">打开终稿</button>
   <button id="revealFinal" type="button">打开所在文件夹</button>
@@ -575,7 +606,7 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   <input type="file" id="referenceUpload" multiple accept="image/png,image/jpeg,image/webp" hidden>
   <section id="empty" aria-label="打开商品图">
     <button type="button" id="drop" class="empty"><svg aria-hidden="true" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="30" height="27" rx="6"/><circle cx="13" cy="16" r="2.5"/><path d="M5 29l8-7 5 4 9-10 7 7"/><circle cx="32" cy="30" r="8" fill="var(--accent)" stroke="var(--shelf)"/><path d="M28.5 30h7M32 26.5v7" stroke="var(--on-accent)"/></svg><strong>拖入商品图</strong><span>也可以点击选图，或直接粘贴</span><small class="small">PNG、JPG、WebP · 8 MB 以内 · 可多选</small></button>
-    <button id="beginBatch" class="outline" hidden>批量修图</button>
+    <div class="importActions"><button id="beginBatch" class="outline" hidden>批量修图</button><button id="vecBegin" class="outline" hidden>LOGO 转矢量</button></div>
   </section>
   <canvas id="lens" hidden aria-hidden="true" width="264" height="264"></canvas>
   <section id="editor" aria-label="标注商品图" hidden>
@@ -757,6 +788,33 @@ header.top{position:sticky;top:0;z-index:3;gap:12px;padding:8px 14px;border-bott
   <h2 id="replaceTitle">换一张图片</h2>
   <p class="notice">当前对话有一份未发送的草稿。换图会替换这份草稿。</p>
   <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>保留当前图</button><button class="primary" value="replace">换图</button></form>
+</dialog>
+<dialog id="vector" aria-labelledby="vectorTitle">
+  <div class="dialog-head">
+    <h2 id="vectorTitle">LOGO 转矢量</h2>
+    <button id="vecClose" aria-label="关闭矢量转换">×</button>
+  </div>
+  <input id="vecFile" type="file" accept="image/png,image/webp,image/jpeg" hidden>
+  <button id="vecPick" class="empty">
+    <svg width="36" height="36" viewBox="0 0 32 32" stroke="currentColor" stroke-width="1.6" fill="none" aria-hidden="true"><path d="M5 23Q5 8 16 8T27 23M4 8h24"/><g fill="var(--paper)"><rect x="13" y="5" width="6" height="6"/><rect x="2" y="20" width="6" height="6"/><rect x="24" y="20" width="6" height="6"/></g></svg>
+    <strong>选择或粘贴 LOGO</strong><span>平面图形效果最佳，推荐透明 PNG</span>
+    <span>最多 12 色 · 400 万像素 · 8 MB</span>
+  </button>
+  <div id="vecWork" hidden>
+    <div class="vecRow">
+      <div id="vecTabs" role="group" aria-label="查看方式"><button data-mode="src">原图</button><button data-mode="svg">矢量</button><button data-mode="diff">差异</button></div>
+      <button id="vecZoom" class="outline" aria-label="放大或还原">放大 4×</button>
+    </div>
+    <div id="vecStage" tabindex="0" aria-label="图形预览"><img id="vecImg" alt="LOGO 预览" draggable="false"></div>
+    <div class="vecRow"><span class="small" id="vecMeta"></span><button id="vecChange">换图</button></div>
+    <div id="vecColors" class="vecRow"></div>
+    <div id="vecCheck" class="small"></div>
+    <div class="vecRow vecBottom">
+      <label>格式 <select id="vecFormat" aria-label="矢量格式"><option>SVG</option><option>PDF</option><option>EPS</option></select></label>
+      <button id="vecSave" class="primary">保存 SVG</button>
+    </div>
+  </div>
+  <div id="vecMsg" role="status" class="small"></div>
 </dialog>
 <dialog id="batch" aria-labelledby="batchHeading">
   <div class="dialog-head"><h2 id="batchHeading">批量修图</h2><button id="batchClose" aria-label="关闭批量修图">×</button></div>
