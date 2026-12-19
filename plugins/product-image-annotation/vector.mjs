@@ -148,6 +148,8 @@ function simplify(points) {
   return path;
 }
 
+class ContourLimit extends Error {}
+
 // March on pixel centres. Edge IDs are shared by adjacent cells; even-odd fill keeps holes open.
 function contours(mask,w,h) {
   const links=new Map();
@@ -156,7 +158,7 @@ function contours(mask,w,h) {
       if(!links.has(i)) links.set(i,[]);
       links.get(i).push(j);
     }
-    if(links.size>85000) throw Error(complex);
+    if(links.size>85000) throw new ContourLimit(complex);
   }
   for(let y=0;y<h-1;y++) for(let x=0;x<w-1;x++){
     const i=y*w+x, a=mask[i]>127,b=mask[i+1]>127,c=mask[i+w+1]>127,d=mask[i+w]>127;
@@ -192,9 +194,111 @@ function contours(mask,w,h) {
   return commands;
 }
 
+// A compressed line drawing on plain paper can have thousands of edge shades.
+// Estimate one solid ink per connected mark, keeping the white space between marks.
+function lineArt(pixels,width,height,paper) {
+  const size=width*height, shade=new Uint8Array(size), owners=new Uint16Array(size);
+  const queue=new Uint32Array(size), marks=[];
+  let uniform=0;
+  for(let i=0;i<size;i++) {
+    const p=i*4, d=Math.hypot(pixels[p]-paper[0],pixels[p+1]-paper[1],pixels[p+2]-paper[2]);
+    if (d<18)uniform++;
+    if (d>50)shade[i]=Math.min(255,Math.round(d/Math.sqrt(3)));
+  }
+  if(uniform<size*.58)throw Error(complex);
+  const hist=new Uint32Array(256);
+  for(let i=0;i<size;i++){
+    if(!shade[i]||owners[i])continue;
+    if(marks.length>=6000) throw Error(complex);
+    hist.fill(0);
+    let n=1;
+    queue[0]=i;owners[i]=marks.length+1;
+    for(let j=0;j<n;j++){
+      const q=queue[j];
+      hist[shade[q]]++;
+      for(const k of [q-width,q+width,q%width?q-1:-1,(q+1)%width?q+1:-1]){
+        if(shade[k]&&!owners[k]){queue[n++]=k;owners[k]=owners[i];}
+      }
+    }
+    // Use the strongest 40% of each mark so the ink is not diluted by its edge.
+    let lo=255, mass=hist[255];
+    while(mass<n*.4)mass+=hist[--lo];
+    const color=[0,0,0];
+    for(let j=0;j<n;j++){
+      const q=queue[j];
+      if(shade[q]>=lo)for(let c=0;c<3;c++)color[c]+=pixels[q*4+c];
+    }
+    marks.push({color:color.map(v=>Math.round(v/mass)),n});
+  }
+  const colors=[paper], weights=[0];
+  function nearest(color){
+    let best=0;
+    for(let j=1;j<colors.length;j++) if(distance(colors[j],color)<distance(colors[best],color)) best=j;
+    return best;
+  }
+  for(const {n,color} of [...marks].sort((a,b)=>b.n-a.n)){
+    if(n<100) break;
+    let k=nearest(color);
+    if(distance(colors[k],color)>28**2) {
+      if(colors.length>=12) throw Error(complex);
+      k=colors.length;
+      colors.push(color);
+      weights.push(0);
+    }
+    if(k) {
+      colors[k]=colors[k].map((v,c)=>(v*weights[k]+color[c]*n)/(weights[k]+n));
+      weights[k]+=n;
+    }
+  }
+  for(let k=1;k<colors.length;k++)colors[k]=colors[k].map(Math.round);
+  for(const mark of marks)mark.ink=nearest(mark.color);
+  const second=new Uint8Array(size),amount=new Uint8Array(size);
+  let bad=0;
+  for(let i=0;i<size;i++){
+    if(!owners[i])continue;
+    let k=marks[owners[i]-1].ink;
+    if(!k) continue;
+    // A thin, pale stroke can touch a much darker mark. Check the neighbouring
+    // core before treating its pixels as a faded edge of that mark.
+    const cut=.7*Math.sqrt(distance(colors[k],paper)/3);
+    if(shade[i]<cut){
+      let far=i;
+      for (let dy=-2;dy<=2;dy++) for(let dx=-2;dx<=2;dx++) {
+        if(i%width+dx<0 || i%width+dx>=width) continue;
+        const p=i+dy*width+dx;
+        if (owners[p]===owners[i] && shade[p]>shade[far]) far=p;
+      }
+      if(shade[far]<cut){
+        const color=[pixels[4*far],pixels[4*far+1],pixels[4*far+2]];
+        k=nearest(color)||k;
+      }
+    }
+    const ink=colors[k];
+    second[i]=k;
+    const den=distance(ink,paper);
+    let t=0;
+    for(let c=0;c<3;c++)t+=(pixels[4*i+c]-paper[c])*(ink[c]-paper[c]);
+    t=Math.min(1,Math.max(0,t/den));
+    amount[i]=Math.round(255*t);
+    if(ink.some((v,c)=>Math.abs(pixels[4*i+c]-paper[c]-(v-paper[c])*t)>36))bad++;
+  }
+  if(bad>size*.025)throw Error(complex);
+  return {first:new Uint8Array(size),second,amount,colors};
+}
+
 function trace(pixels,width,height,lossy) {
   const {colors,transparent}=palette(pixels,width,lossy);
-  const {first,second,amount}=separate(pixels,colors);
+  const parts=separate(pixels,colors);
+  try {
+    return traceLayers(pixels,width,height,colors,parts,transparent);
+  } catch(error) {
+    if(!lossy || transparent || !(error instanceof ContourLimit)) throw error;
+    const marks=lineArt(pixels,width,height,colors[0]);
+    return traceLayers(pixels,width,height,marks.colors,marks,false,true);
+  }
+}
+
+function traceLayers(pixels,width,height,colors,{first,second,amount},transparent,independent=transparent) {
   const mask=new Uint8Array((width+2)*(height+2)),layers=[];
   // Inner edges between adjacent fills can have partial alpha in a rasterized logo.
   // Let the lower ink extend under the next ink, but never into empty background.
@@ -205,11 +309,11 @@ function trace(pixels,width,height,lossy) {
     if(!k && !transparent) commands=[['M',0,0],['L',width,0],['L',width,height],['L',0,height],['Z']];
     else {
       for(let y=0,i=0;y<height;y++) for(let x=0;x<width;x++,i++) {
-        const weight=transparent ? (first[i]===k?255-amount[i]:0)+(second[i]===k?amount[i]:0)
+        const weight=independent ? (first[i]===k?255-amount[i]:0)+(second[i]===k?amount[i]:0)
           : (first[i]>=k?255-amount[i]:0)+(second[i]>=k?amount[i]:0);
         const p=(y+1)*(width+2)+1+x, alpha=pixels[4*i+3];
         mask[p]=Math.round(alpha*weight/255);
-        if(transparent && alpha>=160 && dominant[i]>k) {
+        if(independent && alpha>=160 && dominant[i]>k) {
           for(const j of [x?i-1:-1,x+1<width?i+1:-1,i-width,i+width]) {
             if(dominant[j]===k && pixels[4*j+3]>=160) {mask[p]=255;break;}
           }
@@ -231,7 +335,7 @@ function trace(pixels,width,height,lossy) {
       commands=contours(mask,width+2,height+2);
     }
     count+=commands.length;
-    if(count>24000) throw Error(complex);
+    if(count>24000) throw new ContourLimit(complex);
     if(commands.length)layers.push({ink:hex(colors[k]),commands});
   }
   if(!layers.length || (!transparent && layers.length===1)) throw Error('未分辨出图形和底色，请使用轮廓更清楚的原图。');
