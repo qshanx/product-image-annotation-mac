@@ -486,21 +486,28 @@ async function draft({ action, slot = '', revision = '', state, source, referenc
   return success('草稿已保存', { revision: saved.revision });
 }
 
-// Extra print clauses can describe the placement and ink, never a second edit.
+// A second action in a keep clause must not silently suppress part of the edit.
+function preservesDetails(part) {
+  const match = /^(?:保留|保持|不改变)(.+?)(?:不变)?[。.]?$/.exec(part);
+  if (!match) return false;
+  const detail = /^(?:原有|原本|原来|自然)?(?:[黑白灰银金红橙黄绿青蓝紫粉]色)?(?:拉链|织带|包身|杯身|杯盖|面料|金属)?(?:的)?(?:齿纹|织纹|纹路|纹理|光影|光泽|反光|高光|阴影|颜色|原色|底色|字形|描边|轮廓|线条|图案|细节|结构|质感|材质|五金|拉头|配件|背景|拉链|织带|杯盖|包身|杯身|吸管)$/;
+  return match[1].split(/、|和|与|及|并保留|并保持/).every(term => detail.test(term.trim()));
+}
+
 function printOnly(request) {
-  if (/[。.]\s*\S|移除|清除|改动|调色|变成|增加|再加|更换|调亮|变暗|变亮|同时|另外|换掉|不要印|不加|不印/.test(request)) return false;
   const clauses = request.split(/[，,]/).map(part => part.trim()).filter(Boolean);
-  const print = part => /(?:印上?|加上|添加|丝印).*(?:logo|标志|图案|商标|印花|图标)/i.test(part);
+  const print = part => /^(?:请)?(?:只|仅)?(?:(?:给|在)(?:[黑白灰银金红橙黄绿青蓝紫粉]色)?(?:杯身|杯面|包身|正面|背面|选区|框内)(?:正中|中央|中间|上)?)?(?:印上?|加上|添加|丝印)(?:[黑白灰银金红橙黄绿青蓝紫粉]色|参考图的)?\s*(?:logo|标志|图案|商标|印花|图标)[。.]?$/i.test(part);
   return clauses.filter(print).length === 1 && clauses.every(part =>
-    print(part) || /^(?:保留|保持|沿(?:杯身|杯面|曲面)|贴合(?:杯身|杯面|曲面)|按原稿|用参考图)/.test(part));
+    print(part) || preservesDetails(part) ||
+    /^(?:(?:沿|贴合)(?:杯身|杯面|曲面)(?:透视|弧度)?|按原稿|用参考图(?:的[\w -]{0,48}原稿)?)[。.]?$/.test(part));
 }
 
 // Only opt into neutral-pixel protection for explicitly named hue-to-hue
 // changes with a preservation clause. Leave gray products and compound edits alone.
 function colorOnly(request) {
   const [change, ...keep] = request.split(/[，,]/).map(part => part.trim());
-  return keep.length > 0 && keep.every(part => /^(?:保留|保持|不改变)/.test(part)) &&
-    !/[；;\n]|同时|另外|以及|并且|再把|再将|再加|渐变|换背景|改背景/.test(request) &&
+  return keep.length > 0 && keep.every(preservesDetails) &&
+    !/[；;\n]|同时|另外|以及|并且|再把|再将|再加|渐变|换背景|改背景|涂|去掉|删除|移除|擦除/.test(change) &&
     /^(?:请)?(?:只|仅)?(?:把|将)?[深浅亮暗酒天宝墨湖玫]?[红橙黄绿青蓝紫粉]色[^，。；、和与色]{0,18}(?:改为|改成|换成|变成)[深浅亮暗酒天宝墨湖玫]{0,2}[红橙黄绿青蓝紫粉]色$/.test(change);
 }
 
@@ -579,8 +586,7 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
   const edit = batchRoot ? null : await prepareLocalEdit(original, selection, points);
   const edits = points.filter(item => item.role !== 'protect');
   const request = (edits[0].text.trim() || instruction).trim();
-  const singleEdit = !whole && edits.length === 1 && !(instruction && edits[0].text.trim()) &&
-    !/[。.!！?？]\s*\S|并(?!保留|保持|不改变)|再把|再将|顺便|接着|然后|还要|还需/.test(request);
+  const singleEdit = !whole && edits.length === 1 && !(instruction && edits[0].text.trim());
   const isolateColor = singleEdit && !edits[0].scanRows && colorOnly(request);
   let printBase;
   if (singleEdit && !isolateColor &&
