@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.30';
+  const version = '0.4.35';
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -242,6 +242,7 @@
     if (event.newState === 'open') void checkLocalVersion();
   });
   const maxBytes = 8 * 1024 * 1024;
+  const maxImportBytes = 32 * 1024 * 1024;
   const maxPixels = 16_000_000;
   const maxReferencePixels = 40_000_000;
   const maxNotes = 8;
@@ -299,6 +300,7 @@
   let connected = false;
   let canDownload = false;
   let change = 0;
+  let requestingSplit = false;
   let draftId;
   let record;
   let recordImages = {};
@@ -327,9 +329,9 @@
     const invalid = onlyProtection || (!instruction && (!count || missing.length > 0));
     const whole = !count || annotations.some(wholeImage);
     start.hidden = !embedded || !$('reconnect').hidden || view !== 'editor';
-    $('sendLabel').textContent = busy ? '发送中…' : !connected ? '连接中…' : whole ? '整图发送'
+    $('sendLabel').textContent = busy ? '发送中…' : importing || pendingReferences ? '读取中…' : !connected ? '连接中…' : whole ? '整图发送'
       : edits > 1 && !invalid ? '发送 ' + edits + ' 处修改' : '发送';
-    start.disabled = busy || pendingReferences > 0 || !connected || invalid || composing || Boolean(gesture || adjustment || touchTransform || pan);
+    start.disabled = busy || importing > 0 || pendingReferences > 0 || !connected || invalid || composing || Boolean(gesture || adjustment || touchTransform || pan);
     start.title = onlyProtection ? '请框出要修改的地方' : invalid ? '请先写修改要求' : '发送给 Codex（⌘ + Enter）';
     $('exportTools').hidden = $('download').hidden = !embedded || view !== 'run' || record?.status !== 'complete';
     $('prompts').disabled = busy || isProtected(annotations[selected]);
@@ -346,6 +348,10 @@
       : invalid ? (count ? '修改这处' : '框选局部，或写整图要求') : whole ? '整图要求' : '修改要求';
     hint.toggleAttribute('data-required', Boolean(onlyProtection));
     $('returnNote').hidden = count !== 1 || selected !== null;
+    $('quickFocus').hidden = !annotations[selected] || wholeImage(annotations[selected]);
+    $('quickFocus').disabled = busy || composing;
+    $('quickSplit').hidden = view !== 'editor' || !connected || !!(count || references.length || pendingReferences);
+    $('quickSplit').disabled = busy || composing || importing > 0 || requestingSplit;
     for (const [index, entry] of Array.from($('notes').children).entries()) {
       entry.firstElementChild.toggleAttribute('data-missing', missing.includes(index));
     }
@@ -354,9 +360,10 @@
     $('whole').disabled = busy || !!annotations.length;
     $('vecCurrent').hidden=$('vecBegin').hidden=$('beginBatch').hidden=!connected;
     $('beginBatch').textContent=photos.length?'继续批量修图 · '+photos.length+' 张':'批量修图';
-    $('historyButton').disabled = busy || transmitting || !connected;
+    $('historyButton').disabled = busy || transmitting || importing > 0 || pendingReferences > 0 || !connected;
+    $('drop').disabled = $('beginBatch').disabled = $('vecBegin').disabled = importing > 0;
     $('newImage').hidden = view === 'empty';
-    $('newImage').disabled = busy || transmitting || pendingReferences > 0 || Boolean(gesture || adjustment || pan || touchTransform) || (embedded && !connected);
+    $('newImage').disabled = busy || transmitting || importing > 0 || pendingReferences > 0 || Boolean(gesture || adjustment || pan || touchTransform) || (embedded && !connected);
     for (const name of ['editAgain', 'editResult']) $(name).disabled = busy || transmitting;
     $('showResult').disabled = $('showComparison').disabled = !recordImages.result;
     $('previous').disabled = busy || transmitting;
@@ -366,7 +373,8 @@
     for (const name of ['toggleRole', 'moreButton', 'replace', 'taskText', 'noteText', 'addReference', 'removeReference', 'removeNote', 'reverse', 'size', 'angle', 'resetAngle']) $(name).disabled = busy;
     for (const button of tools) button.disabled = busy || (button.dataset.tool === 'erase' && annotations[selected]?.tool !== 'brush');
     $('adjustNote').disabled = $('moveBrush').disabled = $('doneNote').disabled = busy;
-    $('addReference').disabled = busy || references.length >= maxReferences;
+    $('addReference').disabled = busy || importing > 0 || references.length >= maxReferences;
+    $('replace').disabled = busy || importing > 0 || pendingReferences > 0;
     for (const control of $('referenceCard').querySelectorAll('button,select')) control.disabled = busy;
     const targetField = $('noteInput').hidden ? $('taskText') : $('noteText');
     $('reusePrompt').hidden = !previousRequests.length || targetField.readOnly || !!targetField.value.trim();
@@ -385,7 +393,7 @@
     $('fileName').textContent = image ? image.name + ' · ' + image.width + ' × ' + image.height : '';
     $('fileName').title = $('fileName').textContent;
     $('fileName').parentElement.title = $('fileName').textContent;
-    if (view !== 'run') { clearTimeout(pollTimer); clearTimeout(batchTimer); }
+    if (view !== 'run') { clearTimeout(pollTimer); clearTimeout(batchTimer); if (pendingRecord) markSwitch(null); }
     controls();
   }
 
@@ -398,23 +406,105 @@
     });
   }
 
-  async function localPhoto(file, limit = maxPixels) {
-    if (!file || !file.size || file.size > maxBytes ||
-      !(/^image\/(png|jpeg|webp)$/.test(file.type) || (!file.type && /\.(png|jpe?g|webp)$/i.test(file.name)))) {
-      throw new Error('请选择 8 MB 以内的 PNG、JPG 或 WebP 图片。');
-    }
-    const url = await readImage(file);
-    const image = new Image();
-    image.src = url;
+  async function imageFormat(file) {
+    const h = String.fromCharCode(...new Uint8Array(await file.slice(0, 32).arrayBuffer()));
+    if (h.startsWith('\x89PNG\r\n\x1a\n')) return 'png';
+    if (h.startsWith('\xff\xd8\xff')) return 'jpeg';
+    if (h.startsWith('RIFF') && h.slice(8, 12) === 'WEBP') return 'webp';
+    if (h.startsWith('BM')) return 'bmp';
+    if (/^GIF8[79]a/.test(h)) return 'gif';
+    if (h.slice(4, 8) === 'ftyp' && h.includes('avif')) return 'avif';
+    return '';
+  }
+
+  // Only the working copy crosses the MCP bridge. Keep the original file untouched.
+  async function workingPhoto(file, format, width, height, limit, decoded) {
+    const ratio = Math.min(1, Math.sqrt(limit / (width * height)), 16383 / Math.max(width, height));
+    const surface = document.createElement('canvas');
+    surface.width = Math.max(1, Math.floor(width * ratio));
+    surface.height = Math.max(1, Math.floor(height * ratio));
+    const bitmap = decoded || await createImageBitmap(file, {resizeWidth:surface.width, resizeHeight:surface.height, resizeQuality:'high'});
     try {
-      await image.decode();
-    } catch {
-      throw new Error('这张图片无法读取，请换一个文件。');
+      const ctx = surface.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      const encode = type => new Promise(resolve => surface.toBlob(resolve, type, .96));
+      let blob = await encode('image/png');
+      if (!blob || blob.size > maxBytes) blob = await encode('image/webp');
+      // Very noisy photos may still be larger than the per-image transport budget.
+      // Redraw from the decoded bitmap, never from an already compressed result.
+      if (blob && blob.size > maxBytes) {
+        const down = .94 * Math.sqrt(maxBytes / blob.size);
+        surface.width = Math.max(1, Math.floor(surface.width * down));
+        surface.height = Math.max(1, Math.floor(surface.height * down));
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bitmap, 0, 0, surface.width, surface.height);
+        blob = await encode('image/webp');
+      }
+      if (!blob || blob.size > maxBytes) throw new Error('处理后仍超过 8 MB，请先缩小图片。原文件未更改。');
+      const effects = [];
+      if (format === 'gif') effects.push('取首帧');
+      if (surface.width !== width || surface.height !== height) effects.push('缩放');
+      effects.push(blob.type === 'image/png' ? (format === 'png' ? '重新编码为 PNG' : '转 PNG') : '压缩为 WebP');
+      return {url:await readImage(blob),width:surface.width,height:surface.height,
+        adapted:effects.join('、') + ' · ' + surface.width + ' × ' + surface.height};
+    } finally {
+      bitmap.close();
+      surface.width = surface.height = 0;
     }
-    if (image.naturalWidth * image.naturalHeight > limit) {
-      throw new Error('请选择不超过 ' + limit / 10_000 + ' 万像素的图片。');
+  }
+
+  // Some hosts block blob: previews. Avoid base64-encoding the entire input
+  // just for sizing an oversized PNG. Only decode directly when IHDR fits.
+  async function decodeWorkingPng(file, limit) {
+    const head = new DataView(await file.slice(0, 24).arrayBuffer());
+    if (head.byteLength < 24 || head.getUint32(12) !== 0x49484452) return;
+    const width = head.getUint32(16), height = head.getUint32(20);
+    if (!width || !height || width * height > limit || Math.max(width, height) > 16383) return;
+    return createImageBitmap(file);
+  }
+
+  async function localPhoto(file, limit = maxPixels, logo = false) {
+    if (!file?.size) throw new Error('图片为空，请重新选择。');
+    if (file.size > (logo ? maxBytes : maxImportBytes)) throw new Error(logo ? 'LOGO 图片不能超过 8 MB。' : '每张图片最多 32 MB，请先缩小文件。');
+    const format = await imageFormat(file);
+    const native = ['png','jpeg','webp'].includes(format);
+    if (logo && !native) throw new Error('LOGO 请选择 PNG、JPG 或 WebP 图片。');
+    if (!format) throw new Error('请选择 PNG、JPG、WebP、BMP、AVIF 或 GIF 图片。');
+    const name = file.name || '粘贴的图片';
+    const data = file.type === 'image/'+format ? file : file.slice(0, file.size, 'image/'+format);
+    const url = native && file.size <= maxBytes ? await readImage(data) : '';
+    const image = new Image();
+    const src = url || URL.createObjectURL(data);
+    let decoded;
+    try {
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = async () => {
+          if (url || image.src !== src) return reject(new Error('图片损坏或当前画布无法读取，请先转为 PNG 或 JPG。'));
+          if (format === 'png') {
+            decoded = await decodeWorkingPng(data, limit).catch(() => null);
+            if (decoded) return resolve();
+          }
+          readImage(data).then(result => { image.src = result; }, reject);
+        };
+        image.src = src;
+      });
+      // Use browser-oriented dimensions, including any EXIF rotation.
+      if (decoded) return {name, ...await workingPhoto(data, format, decoded.width, decoded.height, limit, decoded)};
+      const width = image.naturalWidth, height = image.naturalHeight;
+      if (url && width * height <= limit) {
+        await image.decode();
+        return {url, name, width, height};
+      }
+      if (logo) throw new Error('请选择不超过 400 万像素的 LOGO。');
+      if (width * height > 64_000_000) throw new Error('图片超过 6400 万像素，请先缩小尺寸。');
+      return {name, ...await workingPhoto(data, format, width, height, limit)};
+    } catch (error) {
+      if (error instanceof DOMException) throw new Error('图片解码失败，请先转为 PNG 或 JPG。');
+      throw error;
+    } finally {
+      if (!url) URL.revokeObjectURL(src);
     }
-    return { url, name: file.name || '粘贴的图片', width: image.naturalWidth, height: image.naturalHeight };
   }
 
   let slot = '';
@@ -559,19 +649,24 @@
   }
 
   async function choose(files) {
-    if (busy || transmitting || !files.length || batch.open) return;
+    if (busy || transmitting || importing || pendingReferences || !files.length || batch.open) return;
     if (files.length !== 1) return connected ? openBatch(files) : notice('批量修图需在 Codex 打开。',true);
     const generation = ++change;
+    const label = $('drop').querySelector('strong');
+    const idle = label.textContent;
     try {
       ++importing;
+      label.textContent = '正在读取图片…';
+      controls();
       const next = await localPhoto(files[0]);
       if (view === 'empty') await saving;
       if (generation !== change || !(await allowReplace()) || generation !== change) return;
       editPhoto(next);
       changed();
+      if (next.adapted) notice('工作图已' + next.adapted + '，原文件未更改。');
     } catch (error) {
       if (generation === change) notice(error.message, true);
-    } finally { --importing; }
+    } finally { label.textContent = idle; --importing; controls(); }
   }
 
   function fileInput(id, select) {
@@ -591,40 +686,153 @@
     $('vecMsg').textContent=text;
     $('vecMsg').toggleAttribute('data-error',error);
   }
+  let sampling=false, reviewIndex=-1, sampleStart;
+  function imageBox() {
+    const width=$('vecImg').clientWidth,height=$('vecImg').clientHeight;
+    const scale=Math.min(width/drawing.width,height/drawing.height);
+    return {scale,x:(width-drawing.width*scale)/2,y:(height-drawing.height*scale)/2};
+  }
+  function showSpot(center=false) {
+    const r=drawing?.review?.[reviewIndex],ring=$('vecRing');
+    ring.hidden=!r || sampling;
+    if(ring.hidden)return;
+    const box=imageBox(),x=box.x+(r.x+.5)*box.scale,y=box.y+(r.y+.5)*box.scale;
+    ring.style.left=x+'px';ring.style.top=y+'px';
+    if(center) {
+      stage.scrollLeft=x-stage.clientWidth/2;
+      stage.scrollTop=y-stage.clientHeight/2;
+    }
+  }
   function vectorView(mode) {
     for(const b of $('vecTabs').children)b.setAttribute('aria-pressed',String(mode===b.dataset.mode));
     $('vecImg').src = mode==='src' ? sourceLogo.url : mode==='svg'
       ? 'data:image/svg+xml;base64,'+btoa(drawing.svg) : 'data:image/png;base64,'+drawing.diff;
+    if(mode!=='src')sampling=false;
+    $('vecSample').textContent=sampling?'取消取色':'取原色';
+    $('vecSample').setAttribute('aria-pressed',String(sampling));
+    stage.toggleAttribute('data-sample',sampling);
     const ratio=drawing.changed/drawing.pixels*100;
     const edited=drawing.inks.some((v,i)=>v!==drawing.original[i]);
-    $('vecCheck').toggleAttribute('data-warning',ratio>3 && !edited);
-    $('vecCheck').textContent= (mode==='diff'?'红色标出通道差值超过 24 的像素。':'')+
-      (edited?'已调色，':'')+'差异占 '+ratio.toFixed(2)+'%。'+(drawing.lossy?'压缩图取色为近似值。':'')+
-      (ratio>3 && !edited?'偏差较大，建议换清晰原图。':'请放大核对细线、尖角和文字。');
+    const spots=drawing.review||[],spot=spots[reviewIndex];
+    $('vecInspect').hidden=!spots.length || sampling;
+    $('vecInspect').textContent=spot?'下一处 '+(reviewIndex+1)+'/'+spots.length:'定位疑点';
+    $('vecCheck').toggleAttribute('data-warning',!sampling && !edited && (ratio>3 || spots.length>0));
+    const hint=mode==='diff'?'红色为通道差超过 24，橙色为局部偏色，蓝色为疑似断线。':
+      edited?'颜色已锁定，差异含调色。':drawing.lossy?'压缩图颜色为估算值。':'';
+    const risk=spot?(spot.kind?'检查圈内线条是否断开。':'检查圈内颜色。'):
+      spots.length?'请定位复核细线和颜色。':edited?'':'请放大核对细节。';
+    const sampleHint=drawing.inkGroups.some(g=>g.before)
+      ? '点击原图实色区域取色，已统一的颜色会整组更新。'
+      : '点击原图实色区域，将对应色层锁定为该像素的颜色。';
+    $('vecCheck').textContent=sampling?sampleHint:
+      '差异 '+ratio.toFixed(2)+'%。'+hint+risk;
+    showSpot();
   }
+  $('vecSample').onclick=()=>{
+    sampling=!sampling;
+    vectorMessage('');
+    vectorView(sampling?'src':'svg');
+  };
+  $('vecInspect').onclick=()=>{
+    reviewIndex=(reviewIndex+1)%drawing.review.length;
+    stage.setAttribute('data-large','');
+    $('vecZoom').textContent='还原';
+    vectorView('svg');
+    showSpot(true);
+  };
+  new ResizeObserver(()=>showSpot()).observe(stage);
+  function setVectorInk(index,ink) {
+    const inks=drawing.inks.slice();
+    inks[index]=ink;
+    const groups=drawing.inkGroups.map(group=>{
+      if(!group.indices.includes(index))return group;
+      if(!group.before)return {...group,picked:index};
+      for(const i of group.indices)inks[i]=ink;
+      return group;
+    });
+    return convertLogo(sourceLogo,inks,{groups});
+  }
+  function toggleInkGroup(group,ink) {
+    const inks=drawing.inks.slice();
+    const before=group.before?null:group.indices.map(i=>inks[i]);
+    const groups=drawing.inkGroups.map(g=>g===group?{...g,before}:g);
+    group.indices.forEach((i,n)=>{inks[i]=group.before?group.before[n]:ink;});
+    return convertLogo(sourceLogo,inks,{groups});
+  }
+  async function pickSourceInk(event) {
+    if(!sampling || vectorBusy || !sampleStart || Math.hypot(event.clientX-sampleStart.x,event.clientY-sampleStart.y)>4)return;
+    const img=$('vecImg'),rect=img.getBoundingClientRect(),box=imageBox();
+    const x=Math.floor((event.clientX-rect.left-box.x)/box.scale);
+    const y=Math.floor((event.clientY-rect.top-box.y)/box.scale);
+    if(x<0 || y<0 || x>=drawing.width || y>=drawing.height)return;
+    const current=drawing;
+    try {
+      // Identify the underlying path even if two inks were set to the same RGB.
+      let id=0;
+      const map=new Image();
+      map.src='data:image/svg+xml;base64,'+btoa(current.svg.replace(/fill="#[a-f0-9]{6}"/gi,()=>
+        'fill="rgb('+(++id*18)+',0,0)"'));
+      await Promise.all([map.decode(),img.decode()]);
+      if(!sampling || current!==drawing || vectorBusy || !vector.open)return;
+      const ctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+      function pixel(src) {
+        ctx.clearRect(0,0,1,1);
+        ctx.drawImage(src,-x,-y);
+        return ctx.getImageData(0,0,1,1).data;
+      }
+      const layer=pixel(map),color=pixel(img),index=layer[0]/18-1;
+      if(layer[3]!==255 || !current.inks[index] || color[3]!==255) {
+        return vectorMessage('请点在实色区域内部，避开边缘和透明处。',true);
+      }
+      const ink='#'+Array.from(color.slice(0,3),v=>v.toString(16).padStart(2,'0')).join('').toUpperCase();
+      if(await setVectorInk(index,ink))vectorMessage('已锁定原图颜色 '+ink+'，保存时沿用。');
+    } catch {vectorMessage('暂时无法取色，请点击下方色块直接修改。',true);}
+  }
+  stage.onclick=pickSourceInk;
   function vectorUpdate() {
+    reviewIndex=-1;sampling=false;
     $('vecWork').hidden=false;
     $('vecPick').hidden=true;
-    $('vecMeta').textContent=drawing.width+' × '+drawing.height+' · '+drawing.inks.length+' 色 · 纯路径';
+    $('vecMeta').textContent=drawing.width+' × '+drawing.height+' · '+new Set(drawing.inks).size+' 色 · 纯路径';
+    const actions=$('vecGroups');
+    actions.replaceChildren();
+    if(drawing.inkGroups.length)actions.append('全图');
+    for(const group of drawing.inkGroups) {
+      const ink=drawing.inks[group.picked??group.target];
+      const button=document.createElement('button'),swatch=document.createElement('span');
+      swatch.style.backgroundColor=ink;
+      button.dataset.group=group.name;
+      button.toggleAttribute('data-merged',!!group.before);
+      button.append(swatch,(group.before?'撤销统一':'统一')+group.name);
+      button.title=group.before?'恢复统一前的'+group.name+'，其他颜色不变':
+        '将全图 '+group.indices.length+' 个色层统一为 '+ink+'，也可先取原色或调整色块';
+      button.onclick=()=>toggleInkGroup(group,ink);
+      actions.append(button);
+    }
     const colors=$('vecColors');
     colors.replaceChildren();
     drawing.inks.forEach((ink,i)=>{
+      const group=drawing.inkGroups.find(g=>g.before && g.indices.includes(i));
+      if(group && i!==group.indices[0])return;
       const label=document.createElement('label');
       const input=document.createElement('input');
       input.type='color';
       input.value=ink;
       input.setAttribute('aria-label','调整颜色 '+ink);
-      label.title='调整颜色，保留路径';
-      label.append(input,ink);
+      const locked=!!group || ink!==drawing.original[i];
+      label.toggleAttribute('data-locked',locked);
+      label.title=group?'已统一'+group.name+'，调整或取色会同步更新全图 '+group.indices.length+' 个色层':
+        locked?'已锁定 '+ink+'，原色 '+drawing.original[i]:'调整颜色，保留路径';
+      if(group)label.dataset.group=group.name;
+      label.append(input,group?group.name+' '+ink:ink);
       colors.append(label);
       input.onchange=()=>{
-        const inks=drawing.inks.slice();
-        inks[i]=input.value;
+        const color=input.value;
         input.value=ink;
-        void convertLogo(sourceLogo,inks);
+        void setVectorInk(i,color);
       };
     });
-    if(drawing.inks.some((v,i)=>v!==drawing.original[i])) {
+    if(drawing.inks.some((v,i)=>v!==drawing.original[i]) || drawing.inkGroups.some(g=>g.before || g.picked!==undefined)) {
       const reset=document.createElement('button');
       reset.textContent='还原颜色';
       reset.onclick=()=>convertLogo(sourceLogo,drawing.original);
@@ -636,12 +844,12 @@
     vectorBusy=lock;
     for (const field of vector.querySelectorAll('button,input,select'))field.disabled=lock;
   }
-  async function convertLogo(input,inks,format) {
+  async function convertLogo(input,inks,{format,groups}={}) {
     if(vectorBusy || !input) return;
     vectorLock(true);
     vectorMessage(format?'正在保存…':'正在提取轮廓，核对原图…');
     try {
-      const logo=input instanceof File ? await localPhoto(input,4000000) : input;
+      const logo=input instanceof File ? await localPhoto(input,4000000,true) : input;
       const args={name:logo.name,inks,format,digest:format?drawing.digest:undefined};
       if(logo.from)args.from=logo.from;
       else args.source=encoded(logo.url);
@@ -655,9 +863,10 @@
         $('vecZoom').textContent='放大 4×';
       }
       sourceLogo={...logo,url:result.originalUrl || logo.url};
-      drawing=result;
+      drawing={...result,inkGroups:groups??result.inkGroups??[]};
       vectorUpdate();
       vectorMessage('');
+      return true;
     } catch (e) {
       if (input!==sourceLogo && !format) {
         drawing=sourceLogo=null;
@@ -689,20 +898,25 @@
   vector.oncancel=e=>{if(vectorBusy)e.preventDefault();};
   vector.onclose=()=>{
     drawing=sourceLogo=null;
+    sampling=false;reviewIndex=-1;sampleStart=null;
     $('vecImg').removeAttribute('src');
     $('vecWork').hidden=true;
     $('vecPick').hidden=false;
   };
   for(const b of $('vecTabs').children)b.onclick=()=>vectorView(b.dataset.mode);
   $('vecFormat').onchange=()=>{ $('vecSave').textContent='保存 '+$('vecFormat').value;vectorMessage(''); };
-  $('vecSave').onclick=()=>convertLogo(sourceLogo,drawing.inks,$('vecFormat').value.toLowerCase());
+  $('vecSave').onclick=()=>convertLogo(sourceLogo,drawing.inks,{format:$('vecFormat').value.toLowerCase()});
   $('vecZoom').onclick=()=>{
     const large=stage.toggleAttribute('data-large');
+    reviewIndex=-1;
+    showSpot();
+    if(drawing.review?.length)vectorView($('vecTabs').querySelector('[aria-pressed=true]').dataset.mode);
     $('vecZoom').textContent=large?'还原':'放大 4×';
     stage.scrollLeft=(stage.scrollWidth-stage.clientWidth)/2;
     stage.scrollTop=(stage.scrollHeight-stage.clientHeight)/2;
   };
   stage.onpointerdown=e=>{
+    sampleStart={x:e.clientX,y:e.clientY};
     if(!stage.hasAttribute('data-large') || e.button!==0)return;
     stage.setPointerCapture(e.pointerId);
     const x=stage.scrollLeft+e.clientX,y=stage.scrollTop+e.clientY;
@@ -804,7 +1018,7 @@
   }
 
   function addReferences(files, replace) {
-    if (view !== 'editor' || busy || !files.length) return;
+    if (view !== 'editor' || busy || importing || !files.length) return;
     const generation = change;
     ++pendingReferences;
     controls();
@@ -827,6 +1041,8 @@
       changed();
       renderReference();
       referenceError();
+      const notes = next.filter(ref => ref.adapted).map(ref => ref.adapted);
+      if (notes.length && !referenceDialog.open) notice('参考图已' + notes.join('，') + '，原文件未更改。');
     }).catch(error => {
       if (generation === change) referenceError(error.message);
     }).finally(() => {
@@ -865,7 +1081,7 @@
   function openReference(ref, index, editable) {
     editingRef = editable ? ref : undefined;
     $('refTitle').textContent = '参考图 ' + (index + 1);
-    $('refImageName').textContent = ref.name;
+    $('refImageName').textContent = ref.name + (ref.adapted ? ' · 已' + ref.adapted : '');
     $('referencePreview').src = ref.url;
     $('referencePurpose').value = ref.purpose;
     $('referencePurpose').readOnly = !editable;
@@ -946,6 +1162,7 @@
     if (!filesDragged(event)) return;
     event.preventDefault();
     document.body.removeAttribute('data-drag');
+    if (splitDialog.open || $('detailViewer').open) return;
     if(vector.open) vectorFiles([...event.dataTransfer.files]);
     else if(batch.open) void addBatch([...event.dataTransfer.files]);
     else void choose([...event.dataTransfer.files]);
@@ -1084,6 +1301,7 @@
     $('sheet').style.width = width + 'px';
     $('sheet').style.aspectRatio = photo.width + ' / ' + photo.height;
     const after = $('sheet').getBoundingClientRect();
+    if (!$('brushTip').hidden) positionBrushTip(after);
     viewport.scrollLeft += after.left + before.u * after.width - (afterPointer?.clientX ?? before.x);
     viewport.scrollTop += after.top + before.v * after.height - (afterPointer?.clientY ?? before.y);
     const resolution = Math.min(1, (devicePixelRatio || 1) * width / photo.width, 1800 / Math.max(photo.width, photo.height));
@@ -1109,6 +1327,30 @@
     changed(180);
   }
 
+  $('quickFocus').onmousedown=e=>e.preventDefault();
+  $('quickFocus').onclick=$('focusNote').onclick=()=>{
+    const continueWriting=document.activeElement===$('noteText');
+    const item=annotations[selected];
+    if(!item || !photo || gesture || adjustment || pan || touchTransform)return;
+    if ($('notePanel').matches(':popover-open')) $('notePanel').hidePopover();
+    const points=item.tool==='rectangle'?corners.map(c=>cornerOf(frameOf(item),c)):
+      item.tool==='arrow'?[item.points[1]]:item.tool==='brush'?
+        [item,...(item.strokes||[])].filter(line=>!line.erase).flatMap(line=>line.points):item.points;
+    let x0=1,x1=0,y0=1,y1=0;
+    for(const [x,y] of points){
+      x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+    }
+    const sheet=$('sheet'),diameter=item.diameter||0;
+    const w=Math.max(.02,x1-x0,diameter),h=Math.max(.02,y1-y0,diameter);
+    const factor=Math.min(viewport.clientWidth/(sheet.clientWidth*w),viewport.clientHeight/(sheet.clientHeight*h))*.60;
+    zoom=clamp(zoom*factor,1,8);
+    sizeImage();
+    const box=sheet.getBoundingClientRect(), port=viewport.getBoundingClientRect();
+    viewport.scrollLeft+=box.left-port.left+(x0+x1)*box.width/2-viewport.clientWidth/2;
+    viewport.scrollTop+=box.top-port.top+(y0+y1)*box.height/2-viewport.clientHeight/2;
+    if(!continueWriting)viewport.focus({preventScroll:true});
+    changed(150);
+  };
   $('zoomIn').onclick = () => scale(1.35);
   $('zoomOut').onclick = () => scale(1 / 1.35);
   $('fit').onclick = () => scale(1 / zoom);
@@ -1294,20 +1536,19 @@
       return;
     }
     const { width, height } = target.canvas;
-    const points = region.points.map(([x, y]) => [x * width, y * height]);
-    const [first, end] = points;
+    const { points } = region;
     const size = region.diameter * width;
-    const center = region.tool === 'arrow' ? end : first;
-    if (region.tool !== 'arrow' && end) {
+    const center = points[region.tool === 'arrow' ? 1 : 0];
+    if (region.tool !== 'arrow' && points.length > 1) {
       target.beginPath();
-      target.moveTo(...first);
-      for (const point of points.slice(1)) target.lineTo(...point);
+      target.moveTo(points[0][0] * width, points[0][1] * height);
+      for (let i = 1; i < points.length; i++) target.lineTo(points[i][0] * width, points[i][1] * height);
       target.lineCap = target.lineJoin = 'round';
       target.lineWidth = size;
       target.stroke();
     }
     target.beginPath();
-    target.arc(...center, size / 2, 0, 2 * Math.PI);
+    target.arc(center[0] * width, center[1] * height, size / 2, 0, 2 * Math.PI);
     target.fill();
   }
 
@@ -1381,8 +1622,7 @@
     });
   }
 
-  function imagePoint(event) {
-    const box = canvas.getBoundingClientRect();
+  function imagePoint(event, box = canvas.getBoundingClientRect()) {
     const unit = n => Math.round(clamp(n, 0, 1) * 1e6) / 1e6;
     return [unit((event.clientX - box.left) / box.width), unit((event.clientY - box.top) / box.height)];
   }
@@ -1534,8 +1774,11 @@
 
   function positionMarkers() {
     const occupied = [...$('targetHandles').children].filter(h => !h.hidden).map(h => [h.offsetLeft, h.offsetTop]);
+    // Read the sheet once before writing any marker positions during a drag.
+    const { clientWidth, clientHeight } = $('sheet');
+    const bounds = { clientWidth, clientHeight };
     for (const [i, marker] of [...$('markers').children].entries()) {
-      if (annotations[i]) placeMarker(marker, annotations[i], occupied);
+      if (annotations[i]) placeMarker(marker, annotations[i], occupied, bounds);
     }
   }
 
@@ -1568,12 +1811,12 @@
       $('angle').value = frame.angle;
       $('degrees').value = frame.angle + '°';
     }
+    const width = frame && $('sheet').clientWidth;
     for (const handle of $('targetHandles').children) {
       const index = Number(handle.dataset.point);
       let x, y;
       if (!frame) [x, y] = item.points[index];
       else if (index === 4) {
-        const width = $('sheet').clientWidth;
         const offset = { ...frame, h: frame.h + 29 * photo.width / width };
         [x, y] = cornerOf(offset, [0, -1]);
         const flip = Math.min(x, 1 - x, y * photo.height / photo.width, (1 - y) * photo.height / photo.width) * width < 12;
@@ -1584,7 +1827,7 @@
         [x, y] = cornerOf(frame, grips[index]);
         const edge = index > 4;
         if (edge) {
-          handle.hidden = 2 * (index % 2 ? frame.w : frame.h) * $('sheet').clientWidth / photo.width < 54;
+          handle.hidden = 2 * (index % 2 ? frame.w : frame.h) * width / photo.width < 54;
           handle.style.setProperty('--edge', (frame.angle + (index % 2 ? 0 : 90)) + 'deg');
         }
         handle.style.cursor = ['nwse', 'ns', 'nesw', 'ew'][(Math.round(frame.angle / 45) + index * 2 + (edge ? 3 : 4)) % 4] + '-resize';
@@ -2050,16 +2293,21 @@
     finishHandle(true);
   });
 
+  let brushPoint;
+  function positionBrushTip(box) {
+    const tip = $('brushTip');
+    tip.style.inset = '0 auto auto 0';
+    tip.style.translate = brushPoint[0] * box.width + 'px ' + brushPoint[1] * box.height + 'px';
+    tip.style.width = $('size').value + 'px';
+    tip.hidden = false;
+  }
   canvas.addEventListener('pointermove', event => {
     if (touchTransform || pan || adjustment || event.pointerType === 'touch') return;
     canvas.toggleAttribute('data-move', drawingTool === 'moveBrush' || (!gesture && hitRectangle(event) !== -1));
     if (drawingTool !== 'brush' && drawingTool !== 'erase') return;
-    const tip = $('brushTip');
-    const [u, v] = imagePoint(event);
-    tip.style.left = u * 100 + '%';
-    tip.style.top = v * 100 + '%';
-    tip.style.width = $('size').value + 'px';
-    tip.hidden = false;
+    const box = canvas.getBoundingClientRect();
+    brushPoint = imagePoint(event, box);
+    positionBrushTip(box);
   });
   canvas.addEventListener('pointerleave', () => { $('brushTip').hidden = true; });
 
@@ -2253,6 +2501,35 @@
     return imageUrl(await callTool('get_product_image_edit_asset', { id, asset, mode: 'preview', index }));
   }
 
+  // Only reuse immutable images after getJob has checked this panel's order.
+  // Cap retained data URLs; never cache status, drafts or download responses.
+  const recentImages = new Map(), readingImages = new Map();
+  let previewChars = 0;
+  function recordPreview(id, asset, index) {
+    const key = id + '/' + asset + '/' + (index ?? 0);
+    if (recentImages.has(key)) {
+      const value = recentImages.get(key);
+      recentImages.delete(key);
+      recentImages.set(key, value);
+      return value;
+    }
+    if (readingImages.has(key)) return readingImages.get(key);
+    const read = preview(id, asset, index).then(url => {
+      const limit = 12 * 1024 * 1024;
+      if (url.length > limit) return url;
+      while (previewChars + url.length > limit || recentImages.size >= 20) {
+        const first = recentImages.keys().next().value;
+        previewChars -= recentImages.get(first).length;
+        recentImages.delete(first);
+      }
+      recentImages.set(key, url);
+      previewChars += url.length;
+      return url;
+    }).finally(() => readingImages.delete(key));
+    readingImages.set(key, read);
+    return read;
+  }
+
   function imageUrl(response) {
     const image = response.content?.find(item => item.type === 'image');
     if (!image) throw new Error('无法读取预览。');
@@ -2350,7 +2627,7 @@
     if (busy || transmitting || composing || !connected) return;
     if (follow ? view !== 'run' || $('follow').hidden || $('followSend').disabled : view !== 'editor' || $('primary').disabled) return;
     const entry = follow ? followDraft : null;
-    const image = follow ? { ...record, url:recordImages.result, from:{id:record.id,asset:'result'} } : photo;
+    const image = follow ? { ...record, ...resultDimensions(record), url:recordImages.result, from:{id:record.id,asset:'result'} } : photo;
     const extras = follow ? recordImages.references : references;
     const instruction = follow ? '' : $('taskText').value.trim();
     const items = follow ? record.annotations.flatMap((item, i) => isProtected(item) ? [item] :
@@ -2553,6 +2830,7 @@
     if(batchLoading || batchLocked || !inputs.length) return;
     if(photos.length+inputs.length>4) return batchMessage('每批最多 4 张，请分批添加。',true);
     batchLoading=true; batchState();
+    batchMessage('正在读取图片…');
     try {
       const next=[];
       for(const item of inputs) {
@@ -2564,11 +2842,13 @@
       }
       photos.push(...next);
       renderBatch();
+      const adapted = next.filter(p=>p.adapted);
+      if (adapted.length) batchMessage(adapted.length+' 张已适配，原文件未更改。'+adapted.map(p=>p.adapted).join('，'));
     } catch(e){batchMessage(e.message,true);}
     finally {batchLoading=false;batchState();}
   }
   async function openBatch(files=[]) {
-    if (busy || transmitting || batch.open || !connected || pendingReferences) return;
+    if (busy || transmitting || importing || batch.open || !connected || pendingReferences) return;
     if (view==='editor') {
       await flushDraft();
       if ($('saveStatus').hasAttribute('data-error')) return notice('请先保存草稿。',true);
@@ -2614,21 +2894,236 @@
     finally {if(list.children.length>1)marker.remove();}
   };
 
+  // Estimate separate products on a plain background. Coordinates refer to the
+  // whole source, not the resized preview. The user can adjust every suggestion.
+  function colorName(r,g,b) {
+    const top=Math.max(r,g,b), bottom=Math.min(r,g,b), d=top-bottom;
+    if(top<42 || d<Math.max(16,top*.14)) return top<64?'黑色':top>216?'白色':'灰色';
+    const h=(360+60*(top===r?(g-b)/d:top===g?2+(b-r)/d:4+(r-g)/d))%360;
+    if(h<13 || h>=345) return bottom>125?'粉色':'红色';
+    if(h<43) return top<185?'棕色':'橙色';
+    if(h<69) return '黄色';
+    if(h<166) return '绿色';
+    if(h<194) return '青色';
+    if(h<252) return '蓝色';
+    return h<307?'紫色':'粉色';
+  }
+  function suggestProducts(image) {
+    const factor=Math.min(1,480/Math.max(image.naturalWidth,image.naturalHeight));
+    const canvas=document.createElement('canvas');
+    const w=canvas.width=Math.max(1,Math.round(image.naturalWidth*factor));
+    const h=canvas.height=Math.max(1,Math.round(image.naturalHeight*factor));
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='white';ctx.fillRect(0,0,w,h);ctx.drawImage(image,0,0,w,h);
+    const data=ctx.getImageData(0,0,w,h).data;
+    const rgb=i=>[data[i*4],data[i*4+1],data[i*4+2]];
+    const at=(x,y)=>rgb(Math.min(w-1,Math.floor(x*w))+w*Math.min(h-1,Math.floor(y*h)));
+    const edge=[];
+    for(let x=0;x<w;x++)edge.push(rgb(x),rgb((h-1)*w+x));
+    for(let y=1;y<h-1;y++)edge.push(rgb(y*w),rgb((y+1)*w-1));
+    const bg=[0,1,2].map(k=>edge.map(p=>p[k]).sort((a,b)=>a-b)[edge.length>>1]);
+    const suggestions=[];
+    const colors={suggestions,at};
+    if(edge.filter(p=>p.every((v,k)=>Math.abs(v-bg[k])<24)).length<edge.length*.82)return colors;
+    const mask=new Uint8Array(w*h), queue=new Int32Array(w*h);
+    for(let i=0;i<mask.length;i++)mask[i]=Math.max(Math.abs(data[4*i]-bg[0]),Math.abs(data[4*i+1]-bg[1]),Math.abs(data[4*i+2]-bg[2]))>35;
+    const objects=[];
+    for(let i=0;i<mask.length;i++){
+      if(!mask[i])continue;
+      let n=0,left=w,right=0,top=h,bottom=0;
+      const push=j=>{if(mask[j]){mask[j]=0;queue[n++]=j;}};
+      push(i);
+      for(let k=0;k<n;k++){
+        const j=queue[k],x=j%w,y=Math.floor(j/w);
+        left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+        if(x)push(j-1);if(x+1<w)push(j+1);if(y)push(j-w);if(y+1<h)push(j+w);
+      }
+      if(n<w*h*.004 || right-left<w*.026 || bottom-top<h*.03)continue;
+      const bins=new Map();
+      for(let j=0;j<n;j+=Math.max(1,Math.floor(n/1200))){
+        const pixel=queue[j],key=colorName(...rgb(pixel));
+        if(!bins.has(key))bins.set(key,[]);
+        bins.get(key).push(pixel);
+      }
+      const [name,pixels]=[...bins].sort((a,b)=>b[1].length-a[1].length)[0];
+      const dist=p=>(p%w-(left+right)/2)**2+(Math.floor(p/w)-(top+bottom)/2)**2;
+      const center=pixels.reduce((a,b)=>dist(a)<dist(b)?a:b);
+      objects.push({n,x:(center%w+.5)/w,y:(Math.floor(center/w)+.5)/h,name,rgb:rgb(center)});
+    }
+    objects.sort((a,b)=>b.n-a.n);
+    for(const obj of objects){
+      if(obj.n<objects[0].n*.17)break;
+      if(!suggestions.some(a=>a.name===obj.name && Math.hypot(...obj.rgb.map((v,k)=>v-a.rgb[k]))<52))suggestions.push(obj);
+    }
+    suggestions.sort((a,b)=>Math.floor(a.y*4)-Math.floor(b.y*4)||a.x-b.x);
+    return colors;
+  }
+
+  const splitDialog=$('colorSplit');
+  let splitTargets=[], splitSample, splitSource;
+  const splitChanges=[];
+  function changeColors(index, added) {
+    if (batchLocked) return;
+    if (added) splitTargets.splice(index,0,added);
+    else splitTargets.splice(index,1);
+    renderSplit();
+  }
+  $('splitUndo').onclick=()=>{
+    if(batchLocked || !splitChanges.length)return;
+    const {index,removed}=splitChanges.pop();
+    changeColors(index,removed);
+  };
+  $('quickSplit').onclick=async()=>{
+    if(requestingSplit || busy || composing || splitDialog.open || !photo)return;
+    const generation=change;
+    requestingSplit=true;
+    controls();
+    try {
+      const {overrides=[]}=(await callTool('product_image_prompts',{action:'list'})).structuredContent;
+      if(generation!==change || document.querySelector('dialog[open]') || view!=='editor')return;
+      const chosen=overrides.find(item=>item.id==='split-colors') || presets.find(item=>item.id==='split-colors');
+      openColorSplit(chosen.text,$('taskText'));
+    } catch {
+      if(generation===change)notice('未能读取拆色要求，请重试或打开常用提示词。',true);
+    } finally {requestingSplit=false; controls();}
+  };
+  const splitLimit=8;
+  function splitHint(text,error=false){
+    $('splitHint').textContent=text;
+    $('splitHint').classList.toggle('error',error);
+  }
+  function splitState(){
+    const n=splitTargets.length;
+    const names=splitTargets.map(t=>t.name.trim().toLocaleLowerCase());
+    const duplicates=names.map((name,i)=>name && names.indexOf(name)!==names.lastIndexOf(name) ? i+1 : null).filter(Boolean);
+    const duplicate=duplicates.length>0;
+    $('splitUndo').hidden=!splitChanges.length;
+    $('splitCount').textContent=n?'已选 '+n+' 色 · 一色一张':'一色一张';
+    $('splitCount').hidden=n===0;
+    if(!$('splitText').value.trim())$('splitRules').open=true;
+    [...$('splitNames').querySelectorAll('input')].forEach((input,i)=>{
+      input.setAttribute('aria-invalid',String(!names[i] || duplicates.includes(i+1)));
+    });
+    if(!batchLocked){
+      if(n>splitLimit)splitHint('一次最多 8 色，请移除本次不拆的颜色。',true);
+      else if(duplicate)splitHint('第 '+duplicates.join('、')+' 项同名，请改名或移除。',true);
+      else if(names.includes(''))splitHint('请补充色名。',true);
+      else if(!$('splitText').value.trim())splitHint('请写下每张图的要求。',true);
+      else splitHint(n<2?'请在图中点选不同颜色的商品，每色点一次。':'核对色名和位置。点图补选，用 × 移除多选。');
+    }
+    $('splitSend').disabled=batchLocked || n<2 || n>splitLimit || names.includes('') || !!duplicate || !$('splitText').value.trim();
+    $('splitSend').textContent=batchLocked?'发送中…':n<2?'至少选两色':'发送 '+n+' 张';
+    $('splitBody').inert=batchLocked;
+    $('splitClose').disabled=batchLocked;
+  }
+  function renderSplit(){
+    const marks=$('splitMarks'),list=$('splitNames');
+    marks.replaceChildren();list.replaceChildren();
+    splitTargets.forEach((target,i)=>{
+      const row=document.createElement('div'),field=document.createElement('input');
+      field.value=target.name;field.maxLength=16;field.setAttribute('aria-label','第 '+(i+1)+' 张颜色');
+      field.oninput=()=>{target.name=field.value;splitState();};
+      const dot=batchButton(i+1,'编辑第 '+(i+1)+' 张颜色',()=>field.select());
+      dot.style.left='clamp(13px,'+target.x*100+'%,100% - 13px)';
+      dot.style.top='clamp(13px,'+target.y*100+'%,100% - 13px)';
+      const highlight=()=>{
+        const on=row.matches(':focus-within,:hover')||dot.matches(':focus-visible,:hover');
+        for(const elem of [dot,row])elem.toggleAttribute('data-active',on);
+      };
+      for(const elem of [dot,row]){
+        elem.onmouseenter=elem.onmouseleave=elem.onfocusin=elem.onfocusout=()=>queueMicrotask(highlight);
+      }
+      field.onkeydown=e=>{
+        if(e.key!=='Enter'||e.isComposing||e.keyCode===229)return;
+        e.preventDefault();
+        const next=list.children[i+1]?.querySelector('input');
+        if(next)next.select();else field.blur();
+      };
+      const swatch=document.createElement('span');swatch.textContent=i+1;
+      swatch.style.borderBottomColor='rgb('+target.rgb.join(',')+')';
+      row.append(swatch,field,batchButton('×','移除第 '+(i+1)+' 张',()=>{
+        splitChanges.push({index:i,removed:target});
+        changeColors(i);
+      }));
+      marks.append(dot);list.append(row);
+    });
+    splitState();
+  }
+  function openColorSplit(text,field){
+    if(view!=='editor'||field!==$('taskText')||annotations.length||references.length||pendingReferences){
+      notice('拆色需要未标注、无参考图的合图。请用「新修一张」导入，当前内容已保留。',true);
+      return;
+    }
+    if(!connected||batchLocked||busy||transmitting||importing||!photo){notice('画布还未就绪，请稍后重试。',true);return;}
+    const image=$('photo');
+    if(!image.complete||!image.naturalWidth){notice('图片还在读取，请稍后重试。');return;}
+    splitSource=photo;
+    splitChanges.length=0;
+    $('splitPhoto').src=photo.url;
+    $('splitStage').style.aspectRatio=photo.width+'/'+photo.height;
+    $('splitStage').style.width='min(100%, '+(photo.width/photo.height*34)+'dvh)';
+    const requirements=[text,field.value.trim()].filter(Boolean).join('\n');
+    $('splitText').value=requirements;
+    $('splitRules').open=!!field.value.trim();
+    const {suggestions,at}=suggestProducts(image);
+    splitSample=at;
+    splitTargets=suggestions.length>16?[]:suggestions;
+    renderSplit();splitDialog.showModal();
+  }
+  $('splitPhoto').onclick=e=>{
+    if(batchLocked)return;
+    if(splitTargets.length>=splitLimit)return splitHint('一次最多 8 色，请先移除不需要的颜色。',true);
+    const b=e.currentTarget.getBoundingClientRect();
+    const x=Math.max(0,Math.min(1,(e.clientX-b.left)/b.width)),y=Math.max(0,Math.min(1,(e.clientY-b.top)/b.height));
+    const rgb=splitSample(x,y);
+    splitChanges.push({index:splitTargets.length});
+    changeColors(splitTargets.length,{x,y,rgb,name:colorName(...rgb)});
+  };
+  $('splitClose').onclick=()=>splitDialog.close();
+  splitDialog.oncancel=e=>{if(batchLocked)e.preventDefault();};
+  splitDialog.onclose=()=>{splitSource=splitSample=null;splitTargets=[];splitChanges.length=0;$('splitPhoto').removeAttribute('src');};
+  $('splitText').oninput=splitState;
+  $('splitSend').onclick=async()=>{
+    if(batchLocked||$('splitSend').disabled||photo!==splitSource)return;
+    const text=$('splitText').value.trim(), labels=splitTargets.map(t=>t.name.trim());
+    const rows=splitTargets.map(({x,y},i)=>({
+      ...photo, name:labels[i]+'-'+photo.name,
+      instruction:'本单只输出一张图，仅保留中心约在原图左起 '+Math.round(x*100)+'%、上起 '+Math.round(y*100)+'% 的'+labels[i]+'单品。以原图实物色为准。统一正方形白底，商品最长边占画幅约 80%。\n'+text
+    }));
+    if(rows.some(r=>r.instruction.length>500)){$('splitRules').open=true;return splitHint('合并后的要求超过 500 字，请精简后发送。',true);}
+    await sendBatch(rows,text,labels);
+  };
+
   // One active conversation message carries all claimed orders. Never retry an uncertain dispatch.
   $('batchSend').onclick=async()=>{
     if(batchLocked || batchLoading || $('batchSend').disabled) return;
-    const instruction=$('batchText').value.trim();
-    batchLocked=true;batchState();
-    const ids=photos.map(p=>p.id??=randomId());
+    await sendBatch(photos,$('batchText').value.trim());
+  };
+  async function sendBatch(rows,instruction,labels) {
+    const message=labels ? splitHint : batchMessage;
+    const state=labels ? splitState : batchState;
+    const close=()=>{
+      if(labels)splitDialog.close();
+      else {photos=[];$('batchText').value='';$('batchGrid').replaceChildren();batch.close();}
+    };
+    batchLocked=true;state();
+    const ids=rows.map(()=>randomId());
     const prepared=[];
 
-    let attempted=false;
+    let attempted=false, failure='';
     try {
-      for (const [i,p] of photos.entries()) {
-        batchMessage('正在保存第 '+(i+1)+' 张…');
+      if(labels){
+        await flushDraft();
+        if ($('saveStatus').hasAttribute('data-error') || photo!==splitSource) throw Error('原稿未保存，请返回画布确认。');
+      }
+      for (const [i,p] of rows.entries()) {
+        message('正在保存第 '+(i+1)+' 张…');
         const note=p.region || {tool:'rectangle',points:[[0,0],[1,1]],text:''};
-        const args={id:ids[i],name:p.name,instruction,annotations:JSON.stringify([{...note,batchIds:ids}])};
-        if(p.from)args.from=p.from;else args.source=encoded(p.url);
+        const args={id:ids[i],name:p.name,instruction:labels?p.instruction:instruction,
+          annotations:JSON.stringify([{...note,batchIds:ids,...(labels?{batchLabels:labels}:{})}])};
+        if(labels && i>0)args.from={id:ids[0],asset:'source'};
+        else if(p.from)args.from=p.from;
+        else args.source=encoded(p.url);
         if(p.region)args.mask=await exportMask([note],p);
         const saved=(await callTool('prepare_product_image_edit',args,45000)).structuredContent;
         if(saved?.id!==ids[i] || saved.status!=='prepared') throw Error('请到修图记录核对已有单据。');
@@ -2640,62 +3135,101 @@
 
       }
       const text=['请批量修改以下 '+ids.length+' 张商品图。共用要求：'+instruction,
-        ...ids.map((id,i)=>'第 '+(i+1)+' 张标注单 '+id),
+        ...ids.map((id,i)=>'第 '+(i+1)+' 张'+(labels?'（只保留'+labels[i]+'单品）':'')+'标注单 '+id),
         '逐单调用 read_product_image_edit，分别用各单干净底图调用内置 ImageGen 各生成一张，勿拼图。检查商品结构、材质、文字和边缘后逐单调用 finish_product_image_edit，返回各自下载链接。已有终稿跳过，失败单调用 set_product_image_edit_status 标记 failed，继续其他单。'].join('\n');
       attempted=true;
       const response=await request('ui/message',{role:'user',content:[{type:'text',text}],_meta:{'openai/message':{target:'active',send:true}}});
       if(response?.isError){attempted=false;throw Error('对话未接收批量请求。');}
       if(!response)throw Error('投递未确认，请先核对当前对话。');
       await Promise.allSettled(ids.map(id=>setStatus(id,'submitted')));
-      photos=[];$('batchText').value='';$('batchGrid').replaceChildren();batch.close();
+      close();
       await showRecord(ids[0]);
+      // A split keeps the composite draft. A new edit should not overwrite it.
+      if(labels && view==='run' && record?.id===ids[0]){
+        slot=randomId();revision='';storedPhoto=undefined;draftId=undefined;
+      }
     } catch(e){
       if(!attempted) {
         await Promise.allSettled(prepared.map(id=>callTool('set_product_image_edit_status',{id,status:'failed',onlyIfPrepared:true,reason:'批量投递中断，未发往对话。'})));
-        for (const p of photos) delete p.id;
+        failure=e.message;
       } else {
-        photos=[];$('batchText').value='';batch.close();
+        close();
         await showRecord(ids[0]);
         notice('投递未确认，请核对对话和修图记录，不会自动重发。',true);
       }
-      batchMessage(e.message,true);
-    } finally {batchLocked=false;batchState();}
-  };
+    } finally {batchLocked=false;state();if(failure)message(failure,true);}
+  }
 
   let batchTimer;
   function batchTabs(job) {
     clearTimeout(batchTimer);
-    if (view!=='run' || record?.id!==job.id) return;
-    const ids=job.annotations[0]?.batchIds, bar=$('batchBar');
-    bar.replaceChildren();
-    bar.hidden=!Array.isArray(ids) || !ids.includes(job.id) || ids.length>4;
+    if(view!=='run'||record?.id!==job.id)return;
+    const {batchIds:ids,batchLabels:labels}=job.annotations[0]||{},bar=$('batchBar');
+    bar.hidden=!Array.isArray(ids)||!ids.includes(job.id)||ids.length>splitLimit;
     if(bar.hidden)return;
-    const watches=[];
-    for(const [i,id] of ids.entries()) {
-      const button=batchButton('第 '+(i+1)+' 张','查看第 '+(i+1)+' 张',async()=>{
-        if(!busy && !transmitting && record?.id!==id)await showRecord(id);
-      });
-      button.setAttribute('aria-current',String(id===job.id));
-      bar.append(button);
-      watches.push(getJob(id).then(item=>{
-        if(button.isConnected)button.textContent=(i+1)+' · '+(item.status==='complete'?'已完成':statuses[item.status]?.[0] || '待核实');
-        return item.status==='processing' || item.status==='submitted';
-      }).catch(()=>{button.textContent=(i+1)+' · 待核实';return false;}));
+    const owner=JSON.stringify([ids,labels]);
+    if(bar.dataset.owner!==owner){
+      bar.dataset.owner=owner;
+      bar.replaceChildren(...ids.map((id,i)=>{
+        const label=labels?.[i] || '第 '+(i+1)+' 张';
+        const button=batchButton(label,'查看第 '+(i+1)+' 张'+(labels?.[i]?' '+labels[i]:''),()=>{
+          if(busy||transmitting)return;
+          if(record?.id===id){
+            if(pendingRecord){++change;markSwitch(null);notice();}
+          }else void showRecord(id);
+        });
+        button.dataset.id=id;
+        return button;
+      }));
     }
-    Promise.all(watches).then(active=>{
-      if(active.some(Boolean) && record?.id===job.id && view==='run' && !document.hidden)
-        batchTimer=setTimeout(()=>batchTabs(job),4000);
+    const active=bar.children[ids.indexOf(job.id)];
+    if(active.getAttribute('aria-current')!=='true'){
+      for(const button of bar.children)button.setAttribute('aria-current',String(button===active));
+      bar.scrollLeft=active.offsetLeft-bar.offsetLeft-(bar.clientWidth-active.offsetWidth)/2;
+    }
+    const watches=ids.map(async(id,i)=>{
+      const button=bar.children[i];
+      if(button.dataset.done)return false;
+      const label=labels?.[i] || i+1;
+      try{
+        const item=id===record.id?record:await getJob(id);
+        if(!button.isConnected || record?.id!==job.id || view!=='run')return false;
+        button.textContent=label+' · '+(item.status==='complete'?'已完成':statuses[item.status]?.[0]||'待核实');
+        if(item.status==='complete')button.dataset.done='1';
+        if(item.status==='failed')return false;
+        return id!==job.id&&!button.dataset.done;
+      }catch{
+        if(button.isConnected && record?.id===job.id) button.textContent=label+' · 待核实';
+        return id!==job.id;
+      }
     });
+    Promise.all(watches).then(active=>{
+      if(active.some(Boolean)&&record?.id===job.id&&view==='run'&&!document.hidden&&bar.dataset.key===job.id+job.status)
+        batchTimer=setTimeout(()=>batchTabs(record),4000);
+    });
+  }
+  function resultDimensions(job) {
+    const q=job.quality;
+    return q?.width && q.height ? {width:q.width,height:q.height} : {width:job.width,height:job.height};
+  }
+  function qualityLabel() {
+    if(!record || record.status!=='complete')return;
+    const {width,height}=resultDimensions(record),q=record.quality;
+    const full=recordImages.result?.startsWith('data:image/png;');
+    const prefix=full?'终稿 PNG':recordImages.result?'适屏预览 · 下载 PNG':'终稿';
+    $('qualityTitle').textContent=prefix+' '+width+' × '+height+' · '+(q?.changed==null?'暂无完整质检':!q.visible?'改动较弱，请对比':
+      q.outside===null?'查看质检':q.outside===0?'选区外未变':'请复核选区外');
+    $('qualityDetails').textContent=(width!==record.width||height!==record.height?'原图 '+record.width+' × '+record.height+'，按成图尺寸对比。':'')+
+      (q?.changed==null?'本单没有完整逐像素报告。':'变化 '+q.changed+' 像素。'+
+      (q.outside===null?'':'选区外变化 '+q.outside+' 像素。')+(q.protectedPixels?'保护区变化 '+q.protectedChanges+' 像素。':''))+
+      (recordImages.result&&!full?'预览已适配，下载保留终稿尺寸。':'')+'请复核文字、材质和颜色。';
   }
 
   function renderRecord() {
     const q=record.quality;
     $('quality').hidden=record.status!=='complete';
     $('quality').toggleAttribute('data-warning',!q || !q.visible);
-    $('qualityTitle').textContent=!q?'暂无质检数据 · 请对比原图':!q.visible?'改动较弱 · 请对比原图':
-      q.outside===null?'尺寸一致 · 请复核整图':'尺寸一致 · 选区外未变'+(q.protectedPixels?' · 保护区未变':'');
-    $('qualityDetails').textContent=q ? q.width+' × '+q.height+' · 变化 '+q.changed+' 像素'+
-      (q.outside===null?'':' · 选区外 '+q.outside)+' · 请对比核对文字、材质、边缘及颜色。':'本单没有逐像素检测报告。';
+    qualityLabel();
     if (record.annotations[0]?.batchIds && $('batchBar').dataset.key!==record.id+record.status) {
       $('batchBar').dataset.key=record.id+record.status;
       batchTabs(record);
@@ -2729,7 +3263,7 @@
     const images = recordImages;
     images.loading = true;
     try {
-      const image = await preview(id, 'result');
+      const image = await recordPreview(id, 'result');
       if (recordImages !== images || view !== 'run') return;
       images.result = image;
       $('follow').hidden = false;
@@ -2781,7 +3315,7 @@
     $('runOverlay').hidden = !notes;
     $('showNotes').setAttribute('aria-pressed', String(notes));
     Array.from($('runNotes').children).forEach((entry, i) => entry.firstElementChild.setAttribute('aria-pressed', String(i === runSelection)));
-    if (notes) drawRecord();
+    $('detailOpen').hidden = asset!=='result';
     $('runPhoto').src = recordImages[display];
     $('runPhoto').alt = display === 'result' ? '本单修改终稿' : '本单原图';
     $('comparison').hidden = !split;
@@ -2790,17 +3324,47 @@
     $('showOriginal').setAttribute('aria-pressed', String(asset === 'source'));
     $('showComparison').setAttribute('aria-pressed', String(split));
     $('showResult').setAttribute('aria-pressed', String(asset === 'result'));
+    sizeResult();
+    qualityLabel();
     controls();
   }
 
   function sizeResult() {
     if (view !== 'run' || !record) return;
     const box = $('runImage');
-    const scale = Math.min(box.clientWidth / record.width, box.clientHeight / record.height);
-    $('runSheet').style.width = record.width * scale + 'px';
-    $('runSheet').style.height = record.height * scale + 'px';
+    const {width,height}=$('showResult').getAttribute('aria-pressed')==='true'?resultDimensions(record):record;
+    const scale=Math.min(box.clientWidth/width,box.clientHeight/height);
+    $('runSheet').style.width=width*scale+'px';
+    $('runSheet').style.height=height*scale+'px';
     drawRecord();
   }
+
+  // Inspect the actual preview pixels. Touch scrolls natively, mouse drag
+  // only pans while pressed. Never fetch or regenerate another image here.
+  const detail=$('detailViewer'),scrollArea=$('detailScroll');
+  let dragDetail;
+  $('detailOpen').onclick=async()=>{
+    const url=recordImages.result;
+    if(!url || detail.open)return;
+    const img=$('detailPhoto');
+    img.src=url;
+    try{await img.decode();}catch{return notice('无法放大，请重新打开本单。',true);}
+    if(view!=='run'||url!==recordImages.result||detail.open)return;
+    $('detailHeading').textContent=(url.startsWith('data:image/png;')?'终稿':'适屏预览')+' · '+img.naturalWidth+' × '+img.naturalHeight;
+    detail.showModal();
+    scrollArea.scrollTo((scrollArea.scrollWidth-scrollArea.clientWidth)/2,(scrollArea.scrollHeight-scrollArea.clientHeight)/2);
+  };
+  $('detailClose').onclick=()=>detail.close();
+  detail.onclose=()=>{dragDetail=null;$('detailPhoto').removeAttribute('src');};
+  scrollArea.onpointerdown=e=>{
+    if(e.pointerType!=='mouse'||e.button!==0)return;
+    dragDetail={id:e.pointerId,x:e.clientX+scrollArea.scrollLeft,y:e.clientY+scrollArea.scrollTop};
+    scrollArea.setPointerCapture(e.pointerId);
+  };
+  scrollArea.onpointermove=e=>{
+    if(dragDetail?.id===e.pointerId && e.buttons===1)scrollArea.scrollTo(dragDetail.x-e.clientX,dragDetail.y-e.clientY);
+  };
+  scrollArea.onlostpointercapture=()=>{dragDetail=null;};
 
   function updateDivider() {
     const slider = $('compareSlider');
@@ -2818,6 +3382,7 @@
     ++change;
     $('batchBar').hidden=true;
     $('batchBar').dataset.key='';
+    if (!next.annotations[0]?.batchIds) $('batchBar').dataset.owner='';
     $('quality').open=false;
     record = next;
     recordImages = images;
@@ -2859,17 +3424,41 @@
     schedulePoll();
   }
 
+  let pendingRecord;
+  function markSwitch(request) {
+    pendingRecord = request;
+    const switching = Boolean(request);
+    $('run').setAttribute('aria-busy', String(switching));
+    for (const button of $('batchBar').children)
+      button.toggleAttribute('data-opening', button.dataset.id === request?.id);
+    for (const target of [$('run').querySelector('.layout'), $('exportTools'), $('exportMessage'), $('compare')])
+      target.inert = switching;
+  }
+
   async function showRecord(id) {
+    if (pendingRecord?.id === id && pendingRecord.generation === change) return;
     const generation = ++change;
-    notice('正在找回标注单…');
+    const request = {id, generation};
+    const switching = view === 'run' && record?.id !== id;
+    if (switching) markSwitch(request);
+    const delay = setTimeout(() => {
+      if (generation === change) notice('正在找回标注单…');
+    }, 250);
     try {
+      const previous = followDraft;
+      if (switching && previous?.dirty) {
+        await previous.saving;
+        if (generation !== change) return;
+        if (previous.failed) throw Error('续修草稿未保存，仍停在原图。请核对后重试。');
+      }
       const job = await getJob(id);
-      if (!job?.id) throw new Error('找不到这条标注单。');
+      if (generation !== change) return;
+      if (!job?.id || job.id !== id) throw new Error('找不到这条标注单。');
       const [source, result, extras] = await Promise.all([
-        preview(id, 'source'),
-        job.status === 'complete' ? preview(id, 'result') : undefined,
+        recordPreview(id, 'source'),
+        job.status === 'complete' ? recordPreview(id, 'result') : undefined,
         Promise.all((job.references ?? []).map(async (ref, index) => ({
-          ...ref, url:await preview(id, 'reference', index), index, from:id,
+          ...ref, url:await recordPreview(id, 'reference', index), index, from:id,
         }))),
       ]);
       if (generation !== change) return;
@@ -2877,6 +3466,9 @@
       notice();
     } catch (error) {
       if (generation === change) notice(error.message, true);
+    } finally {
+      clearTimeout(delay);
+      if (pendingRecord === request) markSwitch(null);
     }
   }
 
@@ -2905,7 +3497,12 @@
   }
   $('refreshRun').onclick = refreshRecord;
   $('retrySend').onclick = transmit;
-  listen(document, 'visibilitychange', () => { if (!document.hidden) void refreshRecord(); });
+  listen(document, 'visibilitychange', () => {
+    if (!document.hidden) {
+      void refreshRecord();
+      if(view==='run' && record?.annotations[0]?.batchIds)batchTabs(record);
+    }
+  });
 
   async function keepEditing(useResult) {
     const asset = useResult ? 'result' : 'source';
@@ -2918,7 +3515,7 @@
     if (record?.id !== current.id || view !== 'run' || !(await allowReplace())) return;
     if (record?.id !== current.id || view !== 'run') return;
     editPhoto({
-      url, width: current.width, height: current.height, name: current.name, from: { id: current.id, asset },
+      url, ...(useResult ? resultDimensions(current) : {width:current.width,height:current.height}), name: current.name, from: { id: current.id, asset },
       forceNew: !useResult && current.status === 'complete',
     }, useResult ? [] : current.annotations, recordImages.references.map(ref => ({...ref})), useResult ? '' : current.instruction);
     changed();
@@ -2941,10 +3538,10 @@
   $('editResult').onclick = () => keepEditing(true);
 
   const presets = [
-    {name:'拆分单品',text:'将合图里的独立商品逐款拆分，保留原来的颜色、结构、材质和图案，商品完整居中，使用干净白底。'},
-    {name:'修复清晰度',text:'提高清晰度，修复模糊边缘和噪点，保持商品结构、原始色彩、文字与材质真实。'},
-    {name:'商品抠图',text:'抠出完整商品，背景透明，保留真实轮廓、镂空和半透明边缘，去掉杂边。'},
-    {name:'去水印',text:'仅去除画面中的水印，按周围纹理和光影自然补全，保留商品本身的商标、印花和文字。'},
+    {id:'split-colors',name:'拆单品颜色',text:'先确定合图中的所有颜色单品，再按颜色分别生成独立商品图，每张只保留一个颜色。各图商品角度、方向、画面占比和留白一致，保留原色、结构、材质和图案，完整居中，使用干净白底。'},
+    {id:'clarity',name:'修复清晰度',text:'提高清晰度，修复模糊边缘和噪点，保持商品结构、原始色彩、文字与材质真实。'},
+    {id:'cutout',name:'商品抠图',text:'抠出完整商品，背景透明，保留真实轮廓、镂空和半透明边缘，去掉杂边。'},
+    {id:'watermark',name:'去水印',text:'仅去除画面中的水印，按周围纹理和光影自然补全，保留商品本身的商标、印花和文字。'},
   ];
   const picker = $('promptDialog');
   let fieldForPrompt, editingPrompt, writingPrompt = false;
@@ -2957,9 +3554,17 @@
   function usePrompt(text, key) {
     const field = fieldForPrompt;
     if (field.readOnly || field.disabled || !field.getClientRects().length) return;
+    if (key === 'split-colors') {
+      if (picker.open) picker.close();
+      openColorSplit(text, field);
+      return;
+    }
     const original = field.value;
     const insert = original.trim() ? original.trimEnd() + '\n' + text : text;
-    if (insert.length > field.maxLength) return promptFeedback('合并后超过 500 字，请先精简当前要求。', true);
+    if (insert.length > field.maxLength) {
+      if (!picker.open) picker.showModal();
+      return promptFeedback('合并后超过 500 字，请先精简当前要求。', true);
+    }
     if (key) {
       const index = recentPrompts.indexOf(key);
       if (index >= 0) recentPrompts.splice(index, 1);
@@ -2977,10 +3582,11 @@
     editingPrompt = item;
     $('promptPicker').hidden = true;
     $('promptEditor').hidden = false;
-    $('promptHeading').textContent = item ? '编辑常用提示词' : '新增常用提示词';
+    $('promptHeading').textContent = item?.preset ? '编辑内置提示词' : item ? '编辑常用提示词' : '新增常用提示词';
     $('promptName').value = item?.name ?? '';
     $('promptBody').value = item?.text ?? text;
-    $('deletePrompt').hidden = !item;
+    $('deletePrompt').hidden = !item || !!item.preset;
+    $('resetPrompt').hidden = !item?.preset;
     $('deletePrompt').textContent = '删除';
     promptFeedback('');
     $('promptName').focus();
@@ -2999,7 +3605,7 @@
     if (!reusing) search.focus({preventScroll:true});
     $('keepPrompt').hidden = !fieldForPrompt.value.trim();
     promptFeedback(fieldForPrompt.value.trim() ? '选择后追加到当前要求，原文保留。' : '');
-    const render = items => {
+    const render = (items, editable = false) => {
       const rank = item => {
         const position = recentPrompts.indexOf(item.id || item.name);
         return position < 0 ? Infinity : position;
@@ -3007,11 +3613,12 @@
       if (!reusing) items.sort((a, b) => rank(a) - rank(b));
       const filter = () => {
         const query = search.value.trim().toLocaleLowerCase();
-        for (const row of $('promptList').children) row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
+        for (const row of $('promptList').children) row.hidden = !row.dataset.search.includes(query);
       };
       search.oninput = filter;
       $('promptList').replaceChildren(...items.map(item => {
         const row = document.createElement('div');
+        row.dataset.search = [item.name, item.text, item.preset?.name, item.id === 'split-colors' ? '拆分单品' : ''].join(' ').toLocaleLowerCase();
         const use = document.createElement('button');
         use.dataset.use = item.id || item.name;
         const title = document.createElement('span');
@@ -3022,10 +3629,11 @@
         use.append(title,detail);
         use.onclick = () => usePrompt(item.text, reusing ? null : use.dataset.use);
         row.append(use);
-        if (item.id) {
+        if (item.id && editable) {
           const edit = document.createElement('button');
           edit.className = 'quiet';
           edit.textContent = '编辑';
+          edit.setAttribute('aria-label', '编辑' + item.name);
           edit.onclick = () => editPrompt(item);
           row.append(edit);
         }
@@ -3038,8 +3646,9 @@
     $('newPrompt').disabled = $('keepPrompt').disabled = !embedded || !connected;
     if (!embedded || !connected) return render(presets);
     try {
-      const {items} = (await callTool('product_image_prompts',{action:'list'})).structuredContent;
-      if (requestId === promptRequest) render([...items, ...presets]);
+      const {items, overrides = []} = (await callTool('product_image_prompts',{action:'list'})).structuredContent;
+      const builtins = presets.map(preset => ({...(overrides.find(item => item.id === preset.id) || preset), preset}));
+      if (requestId === promptRequest) render([...items, ...builtins], true);
     } catch {
       if (requestId !== promptRequest) return;
       render(presets);
@@ -3050,6 +3659,10 @@
   async function changePrompt(action) {
     if (writingPrompt) return;
     const item = editingPrompt;
+    if (item?.preset && $('promptName').value.trim() === item.preset.name && $('promptBody').value.trim() === item.preset.text) {
+      if (!item.revision) return listPrompts();
+      action = 'remove';
+    }
     const args = {action};
     if (item) Object.assign(args, {id:item.id, revision:item.revision});
     if (action !== 'remove') Object.assign(args,{name:$('promptName').value,text:$('promptBody').value});
@@ -3089,6 +3702,15 @@
   $('newPrompt').onclick = () => editPrompt();
   $('keepPrompt').onclick = () => editPrompt(null, fieldForPrompt.value);
   $('backPrompts').onclick = () => listPrompts();
+  $('resetPrompt').onclick = () => {
+    $('promptName').value = editingPrompt.preset.name;
+    $('promptBody').value = editingPrompt.preset.text;
+    promptFeedback('已填回默认内容，保存后生效。');
+  };
+  $('promptEditor').oninput = () => {
+    promptFeedback('');
+    $('deletePrompt').textContent = '删除';
+  };
   $('promptEditor').onsubmit = event => { event.preventDefault(); void changePrompt(editingPrompt ? 'update' : 'create'); };
   $('deletePrompt').onclick = () => {
     if ($('deletePrompt').textContent === '确认删除') void changePrompt('remove');
@@ -3097,7 +3719,7 @@
 
   let exporting = false;
   async function exportResult(action) {
-    if (exporting || view !== 'run' || record?.status !== 'complete') return;
+    if (exporting || pendingRecord || view !== 'run' || record?.status !== 'complete') return;
     const id = record.id;
     const panel = $('exportMessage');
     const report = (message, path = '', error = false) => {
@@ -3124,7 +3746,8 @@
       const result = (await callTool('export_product_image_final',{id,action},action === 'saveAs' ? 185000 : 30000)).structuredContent;
       const labels = {saved:'已保存终稿',opened:'已交给系统打开',revealed:'已请求系统定位文件',source:'原单终稿路径',cancelled:'已取消保存'};
       if (!Object.hasOwn(labels,result.status) || (result.status !== 'cancelled' && !result.path)) throw new Error('无法核实保存结果。');
-      report(labels[result.status], result.path);
+      const {width,height}=resultDimensions(record);
+      report(labels[result.status]+(result.status==='saved'?' · PNG '+width+' × '+height:''),result.path);
     } catch (error) {
       report((/超时|timeout/i.test(error.message) ? '保存结果未确认，请先核对文件。' : error.message) + ' 可从原对话取回终稿。','',true);
     } finally {

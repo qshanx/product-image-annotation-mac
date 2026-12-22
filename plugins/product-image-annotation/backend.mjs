@@ -1,6 +1,6 @@
 import { checkForUpdate, updateStatus, installedCanvas } from './auto-update.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -243,8 +243,16 @@ async function loadJob(id, thread) {
     optional(stat(path.join(dir, 'dispatch'))),
   ]);
   const dimensions = saved ?? await raster(path.join(dir, 'source.png')).metadata();
+  let quality = result && await optional(readJson(path.join(dir, 'quality.json')));
+  if (result && saved?.whole && !quality) {
+    // The PNG may become visible before its optional quality report.
+    const { width, height } = await raster(path.join(dir, outputName)).metadata();
+    if (width !== saved.width || height !== saved.height) {
+      quality = { width, height, sourceWidth: saved.width, sourceHeight: saved.height, outside: null };
+    }
+  }
   return {
-    quality: result && await optional(readJson(path.join(dir, 'quality.json'))),
+    quality,
     dir, saved, result, id, annotations, width: dimensions.width, height: dimensions.height,
     name: saved?.name ?? '商品图',
     referenceName: saved?.referenceName,
@@ -478,6 +486,24 @@ async function draft({ action, slot = '', revision = '', state, source, referenc
   return success('草稿已保存', { revision: saved.revision });
 }
 
+// Extra print clauses can describe the placement and ink, never a second edit.
+function printOnly(request) {
+  if (/[。.]\s*\S|移除|清除|改动|调色|变成|增加|再加|更换|调亮|变暗|变亮|同时|另外|换掉|不要印|不加|不印/.test(request)) return false;
+  const clauses = request.split(/[，,]/).map(part => part.trim()).filter(Boolean);
+  const print = part => /(?:印上?|加上|添加|丝印).*(?:logo|标志|图案|商标|印花|图标)/i.test(part);
+  return clauses.filter(print).length === 1 && clauses.every(part =>
+    print(part) || /^(?:保留|保持|沿(?:杯身|杯面|曲面)|贴合(?:杯身|杯面|曲面)|按原稿|用参考图)/.test(part));
+}
+
+// Only opt into neutral-pixel protection for explicitly named hue-to-hue
+// changes with a preservation clause. Leave gray products and compound edits alone.
+function colorOnly(request) {
+  const [change, ...keep] = request.split(/[，,]/).map(part => part.trim());
+  return keep.length > 0 && keep.every(part => /^(?:保留|保持|不改变)/.test(part)) &&
+    !/[；;\n]|同时|另外|以及|并且|再把|再将|再加|渐变|换背景|改背景/.test(request) &&
+    /^(?:请)?(?:只|仅)?(?:把|将)?[深浅亮暗酒天宝墨湖玫]?[红橙黄绿青蓝紫粉]色[^，。；、和与色]{0,18}(?:改为|改成|换成|变成)[深浅亮暗酒天宝墨湖玫]{0,2}[红橙黄绿青蓝紫粉]色$/.test(change);
+}
+
 async function prepare({ id = randomUUID(), source, mask, annotations, name, reference, referenceName, from, referenceFrom, references = [],
   instruction = '', forceNew = false, continuation = false }, thread) {
   if (typeof instruction !== 'string' || instruction.length > 500) throw new Error('修改要求限 500 字。');
@@ -543,17 +569,22 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
   if (from) {
     if (!['source', 'result'].includes(from.asset)) throw new Error('请选择原图或成图。');
     previous = await loadJob(from.id, thread);
-    original = await readFile(path.join(previous.dir, assets[from.asset]));
   }
-  const edit = await prepareLocalEdit(original, selection, points);
+  const batchRoot = previous && whole && from.asset === 'source' && thread &&
+    previous.saved?.thread === thread && splitOrder(previous) &&
+    points[0].batchIds?.[0] === previous.id && points[0].batchIds.includes(id) &&
+    JSON.stringify(points[0].batchIds) === JSON.stringify(previous.annotations[0].batchIds) &&
+    JSON.stringify(points[0].batchLabels) === JSON.stringify(previous.annotations[0].batchLabels);
+  if (from && !batchRoot) original = await readFile(path.join(previous.dir, assets[from.asset]));
+  const edit = batchRoot ? null : await prepareLocalEdit(original, selection, points);
   const edits = points.filter(item => item.role !== 'protect');
   const request = (edits[0].text.trim() || instruction).trim();
-  // Only opt into ink isolation for an unambiguous, single print request.
-  // A compound request or an explicit substrate change uses regular compositing.
+  const singleEdit = !whole && edits.length === 1 && !(instruction && edits[0].text.trim());
+  const isolateColor = singleEdit && !edits[0].scanRows && colorOnly(request);
   let printBase;
-  if (!whole && edits.length === 1 && !(instruction && edits[0].text.trim()) &&
+  if (singleEdit && !isolateColor &&
       !/换色|改色|底色|背景|改成|改为|换成|调整颜色|材质|纹理|渐变|重绘|去掉|替换|[；;\n]/i.test(request)) {
-    if (/^(?:[^，,。]*)(?:印上?|加上|添加|丝印)[^，,。]*(?:logo|标志|图案|商标|印花|图标)[。.]?$/i.test(request)) {
+    if (printOnly(request)) {
       printBase = 'source';
     } else if (from?.asset === 'result' && previous.saved?.printBase &&
         /小一点|大一点|放大|缩小|移动|挪|上移|下移|左移|右移/.test(request)) {
@@ -578,11 +609,12 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
   await mkdir(jobs, { recursive: true, mode: 0o700 });
   const staging = await mkdtemp(path.join(jobs, '.prepare-'));
   try {
-    const { width, height } = edit.original.info;
+    const { width, height } = batchRoot ? previous : edit.original.info;
     const job = {
       id, thread, fingerprint, width, height, name: cleanLabel(name), createdAt: Date.now(),
-      instruction, whole, crop: edit.crop,
-      previousId: from?.id, printBase,
+      instruction, whole, crop: batchRoot ? previous.saved.crop : edit.crop,
+      previousId: batchRoot ? previous.saved.previousId : from?.id, printBase,
+      ...(isolateColor && { isolateColor }),
       referenceName: metadata[0]?.name,
       references: metadata,
     };
@@ -602,7 +634,9 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
         await writeFile(output, await image.autoOrient().png().toBuffer(), { mode: 0o600 });
       }
     }
-    await saveEditInputs(staging, edit, points);
+    // Each colour keeps its own file but uses the exact normalized first input.
+    if (batchRoot) await copyFile(path.join(previous.dir, assets.source), path.join(staging, assets.source));
+    else await saveEditInputs(staging, edit, points);
     // Publish the record and all of its inputs together.
     for (const [filename, contents] of Object.entries(files)) {
       await writeFile(path.join(staging, filename), contents, { mode: 0o600 });
@@ -642,6 +676,10 @@ async function asset({ id, asset, mode, index = 0 }, thread) {
   if (asset === 'reference' && (!Number.isInteger(index) || !job.references[index])) throw new Error('找不到这张参考图。');
   const filename = path.join(job.dir, asset === 'reference' ? refFile(index) : assets[asset]);
   if (mode === 'preview') {
+    // Use the identical final file for preview and download when it fits the panel.
+    if (asset === 'result' && job.result?.size <= maxBytes) {
+      return { content: [{ type: 'image', mimeType: 'image/png', data: (await readFile(filename)).toString('base64') }] };
+    }
     const cached = path.join(job.dir, 'preview-' + asset + (asset === 'reference' && index ? '-' + (index + 1) : '') + '.webp');
     let preview = await optional(readFile(cached));
     if (!preview) {
@@ -661,6 +699,44 @@ async function asset({ id, asset, mode, index = 0 }, thread) {
       blob: (await readFile(filename)).toString('base64'),
     } }],
   };
+}
+
+function regionHint(item, job) {
+  const crop = job.saved?.crop;
+  if (!crop || job.saved.whole) return '';
+  const pos = ([x,y]) => {
+    const u = (x * job.width - crop.left) / crop.width;
+    const v = (y * job.height - crop.top) / crop.height;
+    if (u < 0 || u > 1 || v < 0 || v > 1) return '位于裁片外';
+    return (u * 100).toFixed(1) + '%，' + (v * 100).toFixed(1) + '%';
+  };
+  const [a,b] = item.points;
+  if (item.tool === 'arrow' || item.tool === 'point') {
+    const tip = item.tool === 'arrow';
+    const size = Math.max(1, Math.round(item.diameter * job.width));
+    return (tip ? '箭头尖端（' : '点中心（') + pos(tip ? b : a) + '），直径约 ' + size + ' px';
+  }
+  if (item.tool === 'brush') {
+    if (item.scanRows) return '智能选区';
+    if (item.strokes?.some(stroke => stroke.erase)) return '涂选范围（已扣除擦除部分）';
+    const end = item.points.at(-1);
+    return '涂选起点（' + pos(a) + '）' + (end === a ? '' : '，到（' + pos(end) + '）') +
+      '，笔宽约 ' + Math.max(1, Math.round(item.diameter * job.width)) + ' px' +
+      (item.strokes?.length ? '，包括后续补涂范围' : '');
+  }
+  const radians = (item.angle || 0) * Math.PI / 180;
+  const dx = (b[0] - a[0]) * job.width, dy = (b[1] - a[1]) * job.height;
+  const w = Math.abs(dx * Math.cos(radians) + dy * Math.sin(radians));
+  const h = Math.abs(dy * Math.cos(radians) - dx * Math.sin(radians));
+  return '框中心（' + pos([(a[0]+b[0])/2, (a[1]+b[1])/2]) + '），范围约 ' +
+    Math.max(1, Math.round(w)) + ' × ' + Math.max(1, Math.round(h)) + ' px' +
+    (item.angle ? '，顺时针角度 ' + item.angle + '°' : '');
+}
+
+function splitOrder(job) {
+  const first=job.annotations?.[0];
+  return job.saved?.whole && Array.isArray(first?.batchIds) && first.batchIds.includes(job.id) &&
+    Array.isArray(first.batchLabels) && first.batchLabels.length===first.batchIds.length;
 }
 
 async function describe(id, thread) {
@@ -684,31 +760,45 @@ async function describe(id, thread) {
   const instruction = job.saved?.instruction;
   const notes = [
     ...(instruction ? [(whole ? '整图要求：' : '共用要求：') + instruction] : []),
-    ...job.annotations.map(({ text, role }, index) => (index + 1) + '. ' + (role === 'protect'
-      ? '保护区，保持原像素不变' : text.trim() || '按共用要求修改')),
+    ...job.annotations.map((item, index) => {
+      const hint = regionHint(item, job);
+      return (index + 1) + '. ' + (hint ? hint + ' · ' : '') + (item.role === 'protect'
+        ? '保护区，保持原像素不变' : item.text.trim() || '按共用要求修改');
+    }),
   ].join('\n');
   const crop = job.saved?.crop;
+  const split = splitOrder(job);
+  const imagePrompt = job.result ? undefined : [
+    split ? '从图 1 拆出下面指定的一件实物，正方形白底，按要求统一角度、方向和占比。不要拼图或混用相邻款的配色。'
+      : whole ? '编辑图 1 的原图。除明确要求外，保持原画幅、商品位置、占比和视角。'
+      : '仅局部修改图 1。坐标以图 1 左上角为原点，先横后纵。保持原构图' +
+        (crop ? '和比例（' + crop.width + ' × ' + crop.height + ' px）' : '') +
+        '，禁止移动、缩放或重裁底图。范围是可修改的上限，不必填满。',
+    notes,
+    ...references.map((ref, index) => '图 ' + (index + 2) + '（参考图 ' + (index + 1) + '）用途：' +
+      (ref.purpose || '按本单要求对照细节')),
+    references.length && '以图 1 为底图。参考图只提供指定内容，除明确要求外不移植其他物件、背景或版式。',
+    job.saved?.printBase && '只改印花。字形、负空间与细线按原稿，沿表面透视，保留底材纹理和受光。除指定内容和原稿已有细节外，不另加底板、色块或描边。',
+    !whole && '与原图接合的边缘、接缝和高光必须连续。禁止画出定位用的选框、箭头或编号。',
+    '保留未指定变动的轮廓、原色、配件数量、遮挡关系、材质纹理和光影。原有文字和标志不得擅自重写或添字。',
+  ].filter(Boolean).join('\n');
   await writeStatus(job, 'processing');
   return success([
-    '标注单 ' + id, notes, JSON.stringify(files),
+    '标注单 ' + id, job.result && notes, JSON.stringify(files),
     job.result
-      ? '已有终稿，请直接展示并提供文件下载链接。'
-      : whole ? '整图任务。直接使用原图，保持原画幅及商品身份。'
-        : '局部任务。先看编号指引，生成以无标记裁片为原图。仅在需要了解构图或材质时查看全图。绿色区域是回贴范围。',
-    job.annotations.some(item => item.role === 'protect') && '保护框优先，已从绿色范围中扣除。仅修改绿色范围，不要改动留空的保护位置。',
-    !job.result && crop && '候选图保持裁片构图与比例 ' + crop.width + ' × ' + crop.height + '。锁定未要求修改的商品轮廓、色号、字形、材质、光线和遮挡关系。',
-    !job.result && !whole && '将选区内外相接的边缘逐条对齐，延续原来的宽度、纹理、高光和阴影。编号、箭头与绿色仅用于定位，不得出现在候选图。共用要求适用于所有选区，逐处核对后再交付。',
-    ...references.map((ref, index) => '参考图 ' + (index + 1) + '（生图输入第 ' + (index + 2) + ' 张）' +
-      refFile(index) + ' 用途：' + (ref.purpose || '按本单说明对照商品细节')),
+      ? '已有终稿，只展示并提供本单修改终稿.png 的下载链接，不要再次生成或使用候选图。'
+      : 'ImageGen 编辑要求（imagePrompt）：\n' + imagePrompt,
+    !job.result && !whole && '先对照编号指引和干净裁片，把每处位置落实到可见部件。绿色是扣除保护范围后的允许区域，箭头只看尖端。指引图不得作为模型输入。',
     !job.result && references.length > 0 && '先逐张查看，再将下列列表完整传入同一次 ImageGen 调用。首张为干净底图，后续按顺序为全部参考图。不能仅用文字转述、拼图、漏图或将指引图混入；若无法完整传入，明确报错并标记失败。换标时按 product-logo-replace 核对字形、透视、材质和遮挡。\nreferenced_image_paths=' + JSON.stringify(referenced_image_paths),
-    !job.result && '将本单要求合并成一次内置 ImageGen 请求，目标为一张候选图。核对指定修改与保留项后调用 finish_product_image_edit。只有定位到具体缺陷时才定向重试；无法完成时调用 set_product_image_edit_status 标记 failed 并注明原因。',
-  ].filter(Boolean).join('\n'), { id, notes, files, references, referenced_image_paths });
+    !job.result && '用 imagePrompt 和已核实的部件位置发起一次内置 ImageGen 请求，生成一张候选图。放大逐项检查修改、文字、细线和保留项。只有定位到具体缺陷时才定向重试。通过后调用 finish_product_image_edit，查看返回的 output，仅展示并链接这份终稿。无法完成时调用 set_product_image_edit_status 标记 failed 并注明原因。',
+  ].filter(Boolean).join('\n'), { id, notes, files, references, referenced_image_paths,
+    ...(job.result ? { output: files[outputName] } : { imagePrompt }) });
 }
 
 async function finish({ id, candidatePath }, thread) {
   const job = await loadJob(id, thread);
   const output = path.join(job.dir, outputName);
-  const done = () => success('已合成终稿。请在当前回复中展示图片并附下载链接，文件路径为 ' + output, { id, output });
+  const done = () => success('已合成终稿。请查看 output 复核实际回贴效果。回复中的图片和下载链接都使用同一份终稿，不使用候选图或预览图。文件路径为 ' + output, { id, output });
   if (job.result) return done();
   if (typeof candidatePath !== 'string' || !path.isAbsolute(candidatePath)) throw new Error('请提供 Codex 保存的候选图路径。');
   const candidate = await realpath(candidatePath);
@@ -726,6 +816,8 @@ async function finish({ id, candidatePath }, thread) {
     throw new Error('选区指引不能作为终稿，请使用无标记的改图结果。');
   }
   const edit = await prepareLocalEdit(source, mask, job.annotations);
+  // Older pending jobs must use the exact crop that was sent to the generator.
+  if (job.saved?.crop) edit.crop = job.saved.crop;
   let base;
   if (job.saved?.printBase === 'source') base = edit.original.data;
   else if (job.saved?.printBase) {
@@ -734,6 +826,8 @@ async function finish({ id, candidatePath }, thread) {
       base = await sharp(path.join(parent.dir, assets.source)).ensureAlpha().raw().toBuffer();
     }
   }
+  if (job.saved?.isolateColor) edit.isolateColor = true;
+  if (splitOrder(job)) edit.squareOutput=true;
   const image = await applyLocalEdit(edited, edit, base);
   const quality = await assessResult(image, edit, job.annotations);
   const temporary = path.join(job.dir, randomUUID() + '.png');
