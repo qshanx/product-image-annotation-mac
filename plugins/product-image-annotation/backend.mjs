@@ -579,7 +579,8 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
   const edit = batchRoot ? null : await prepareLocalEdit(original, selection, points);
   const edits = points.filter(item => item.role !== 'protect');
   const request = (edits[0].text.trim() || instruction).trim();
-  const singleEdit = !whole && edits.length === 1 && !(instruction && edits[0].text.trim());
+  const singleEdit = !whole && edits.length === 1 && !(instruction && edits[0].text.trim()) &&
+    !/[。.!！?？]\s*\S|并(?!保留|保持|不改变)|再把|再将|顺便|接着|然后|还要|还需/.test(request);
   const isolateColor = singleEdit && !edits[0].scanRows && colorOnly(request);
   let printBase;
   if (singleEdit && !isolateColor &&
@@ -618,6 +619,10 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
       referenceName: metadata[0]?.name,
       references: metadata,
     };
+    if (whole && from?.asset === 'source' && thread && previous.saved?.thread === thread &&
+        !points[0].batchIds && splitOrder(previous) && instruction.includes('统一正方形白底')) {
+      job.splitRetry = true;
+    }
     const files = { 'annotations.json': JSON.stringify(points), 'job.json': JSON.stringify(job) };
     if (!whole) files['mask.png'] = points.some(item => item.role === 'protect')
       ? await sharp({create:{width,height,channels:3,background:'#fff'}}).joinChannel(edit.alpha, {raw:{width,height,channels:1}}).png().toBuffer()
@@ -734,6 +739,7 @@ function regionHint(item, job) {
 }
 
 function splitOrder(job) {
+  if (job.saved?.whole && job.saved.splitRetry) return true;
   const first=job.annotations?.[0];
   return job.saved?.whole && Array.isArray(first?.batchIds) && first.batchIds.includes(job.id) &&
     Array.isArray(first.batchLabels) && first.batchLabels.length===first.batchIds.length;
