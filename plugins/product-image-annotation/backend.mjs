@@ -9,7 +9,7 @@ import sharp from 'sharp';
 import { prompts } from './prompts.mjs';
 import { vectorize } from './vector.mjs';
 import { exportFinal, exportVector } from './export.mjs';
-import { assessResult, applyLocalEdit, isWholeImage, maxEditPixels, prepareLocalEdit, readAnnotations, saveEditInputs } from './local-edit.mjs';
+import { detailPoints, assessResult, applyLocalEdit, isWholeImage, maxEditPixels, prepareLocalEdit, readAnnotations, saveEditInputs } from './local-edit.mjs';
 
 const resourceUri = 'ui://product-image-annotation/canvas.html';
 const uiType = 'text/html;profile=mcp-app';
@@ -189,7 +189,7 @@ const tools = [
   {
     name: 'finish_product_image_edit',
     description: '把 Codex ImageGen 的候选图按该单选区回贴，保存全尺寸终稿，并同步给原画布。',
-    inputSchema: input({ id: string, candidatePath: string }, ['id', 'candidatePath']),
+    inputSchema: input({ id: string, candidatePath: string, detailReview: { type:'string', maxLength:240, description:'按实图写下品类、场景及核对过的可见配件、文字和纹理，有不确定处明确写出。' } }, ['id', 'candidatePath']),
   },
 ];
 
@@ -560,6 +560,8 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
 
   if (points.length > 1 && points.some(isWholeImage)) throw new Error('整图和局部选区请分开提交。');
   const whole = mask === undefined && points.length === 1 && isWholeImage(points[0]);
+  if (instruction === '智能场景｜自定义') throw new Error('请写下自定义场景。');
+  if (!whole && instruction.startsWith('智能场景｜')) throw new Error('智能场景只用于整图，请退出场景或撤销选区。');
   const selection = whole ? undefined : decode(mask);
   const entry = !forceNew && completedEntry(thread, fingerprint);
   if (entry) {
@@ -622,6 +624,7 @@ async function prepare({ id = randomUUID(), source, mask, annotations, name, ref
       instruction, whole, crop: batchRoot ? previous.saved.crop : edit.crop,
       previousId: batchRoot ? previous.saved.previousId : from?.id, printBase,
       ...(isolateColor && { isolateColor }),
+      details: batchRoot ? previous.saved.details : detailPoints(edit),
       referenceName: metadata[0]?.name,
       references: metadata,
     };
@@ -688,7 +691,8 @@ async function asset({ id, asset, mode, index = 0 }, thread) {
   const filename = path.join(job.dir, asset === 'reference' ? refFile(index) : assets[asset]);
   if (mode === 'preview') {
     // Use the identical final file for preview and download when it fits the panel.
-    if (asset === 'result' && job.result?.size <= maxBytes) {
+    if ((asset === 'result' && job.result?.size <= maxBytes) ||
+        (asset === 'source' && (await stat(filename)).size <= maxBytes)) {
       return { content: [{ type: 'image', mimeType: 'image/png', data: (await readFile(filename)).toString('base64') }] };
     }
     const cached = path.join(job.dir, 'preview-' + asset + (asset === 'reference' && index ? '-' + (index + 1) : '') + '.webp');
@@ -780,7 +784,15 @@ async function describe(id, thread) {
   ].join('\n');
   const crop = job.saved?.crop;
   const split = splitOrder(job);
+  const scene = whole && !split && instruction?.match(/^智能场景｜([^\n]{1,32})/u)?.[1];
+  const detailHint = job.saved?.details?.map(p =>
+    Math.round(p.u*100)+'% × '+Math.round(p.v*100)+'%').join('、');
   const imagePrompt = job.result ? undefined : [
+    scene && (scene === '自动匹配'
+      ? '先看图 1 的实物，按品类选一个真实使用场景。杯壶可用户外茶歇，箱包可用城市通勤，文具可用办公桌，其他商品按用途匹配。只使用一个合适场景。'
+      : '为图 1 布置与商品用途相符的场景：' + scene + '。'),
+    scene && '只换环境，商品完整入镜。背景有自然景深，光线与产品一致，补足接触阴影。不得遮挡、复制或重新设计商品。用户补充的场景要求优先。',
+    '先辨认原图的部件和材质，除用户指定的改动外，逐项保留可见配件、印字、针脚、扣件、开孔和连接关系。不得凭空添加看不清的文字。',
     split ? '从图 1 拆出下面指定的一件实物，正方形白底，按要求统一角度、方向和占比。不要拼图或混用相邻款的配色。'
       : whole ? '编辑图 1 的原图。除明确要求外，保持原画幅、商品位置、占比和视角。'
       : '仅局部修改图 1。坐标以图 1 左上角为原点，先横后纵。保持原构图' +
@@ -800,17 +812,23 @@ async function describe(id, thread) {
     job.result
       ? '已有终稿，只展示并提供本单修改终稿.png 的下载链接，不要再次生成或使用候选图。'
       : 'ImageGen 编辑要求（imagePrompt）：\n' + imagePrompt,
+    !job.result && detailHint && '请先放大核对图 1 的高细节位置（从左、从上）：'+detailHint+'。这些坐标仅用于检查，不是新增的修改要求。',
+    !job.result && '看原图识别商品及关键部件，把实际可见的保留项写进本次 ImageGen 指令。对照候选逐项检查，发现漏件、错字或断线时针对性修正。调用 finish_product_image_edit 时在 detailReview 简述实图核对结果。',
     !job.result && !whole && '先对照编号指引和干净裁片，把每处位置落实到可见部件。绿色是扣除保护范围后的允许区域，箭头只看尖端。指引图不得作为模型输入。',
     !job.result && references.length > 0 && '先逐张查看，再将下列列表完整传入同一次 ImageGen 调用。首张为干净底图，后续按顺序为全部参考图。不能仅用文字转述、拼图、漏图或将指引图混入；若无法完整传入，明确报错并标记失败。换标时按 product-logo-replace 核对字形、透视、材质和遮挡。\nreferenced_image_paths=' + JSON.stringify(referenced_image_paths),
     !job.result && '用 imagePrompt 和已核实的部件位置发起一次内置 ImageGen 请求，生成一张候选图。放大逐项检查修改、文字、细线和保留项。只有定位到具体缺陷时才定向重试。通过后调用 finish_product_image_edit，查看返回的 output，仅展示并链接这份终稿。无法完成时调用 set_product_image_edit_status 标记 failed 并注明原因。',
   ].filter(Boolean).join('\n'), { id, notes, files, references, referenced_image_paths,
-    ...(job.result ? { output: files[outputName] } : { imagePrompt }) });
+    ...(job.result ? { output: files[outputName] } : { imagePrompt, detailHint, scene }) });
 }
 
-async function finish({ id, candidatePath }, thread) {
+async function finish({ id, candidatePath, detailReview }, thread) {
   const job = await loadJob(id, thread);
   const output = path.join(job.dir, outputName);
-  const done = () => success('已合成终稿。请查看 output 复核实际回贴效果。回复中的图片和下载链接都使用同一份终稿，不使用候选图或预览图。文件路径为 ' + output, { id, output });
+  const done = async () => {
+    const report = job.quality ?? await optional(readJson(path.join(job.dir, 'quality.json')));
+    const weak = report?.landmarks?.filter(p=>p.weaker).length;
+    return success((weak ? '有 '+weak+' 处细线对比度下降，请放大复核。' : '')+'已合成终稿。请查看 output 复核实际回贴效果。回复中的图片和下载链接都使用同一份终稿，不使用候选图或预览图。文件路径为 ' + output, { id, output, quality:report });
+  };
   if (job.result) return done();
   if (typeof candidatePath !== 'string' || !path.isAbsolute(candidatePath)) throw new Error('请提供 Codex 保存的候选图路径。');
   const candidate = await realpath(candidatePath);
@@ -841,7 +859,8 @@ async function finish({ id, candidatePath }, thread) {
   if (job.saved?.isolateColor) edit.isolateColor = true;
   if (splitOrder(job)) edit.squareOutput=true;
   const image = await applyLocalEdit(edited, edit, base);
-  const quality = await assessResult(image, edit, job.annotations);
+  const quality = await assessResult(image, edit, job.annotations, job.saved?.details);
+  if (typeof detailReview === 'string' && detailReview.trim()) quality.review=detailReview.trim().slice(0,240);
   const temporary = path.join(job.dir, randomUUID() + '.png');
   try {
     await writeFile(temporary, image, { mode: 0o600, flag: 'wx' });

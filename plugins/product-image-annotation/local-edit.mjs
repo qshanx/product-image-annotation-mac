@@ -269,7 +269,46 @@ function inkCoverage(pixels, base, width, alpha, crop) {
   return delta;
 }
 
-export async function assessResult(image, edit, items) {
+// Compare the same source landmarks on a normalized grid. A weaker edge is a
+// review cue, not proof that a letter, a seam or a component has disappeared.
+function detailGrid(data, width, height, crop) {
+  const cols = Math.min(448, crop.width), rows = Math.min(448, crop.height);
+  const gray = new Uint8Array(cols * rows);
+  for (let y=0; y<rows; y++) {
+    const row = Math.min(height-1, crop.top + Math.floor((y+.5)*crop.height/rows));
+    for (let x=0; x<cols; x++) {
+      const col = Math.min(width-1, crop.left + Math.floor((x+.5)*crop.width/cols));
+      const at = (row*width+col)*4;
+      const v = (data[at]*3+data[at+1]*6+data[at+2])/10;
+      gray[y*cols+x] = 255 - (255-v)*data[at+3]/255;
+    }
+  }
+  const grid = new Uint32Array(12*12);
+  for (let y=1; y<rows-1; y++) {
+    for (let x=1; x<cols-1; x++) {
+      const i = y*cols+x;
+      const strength = Math.abs(4*gray[i]-gray[i-1]-gray[i+1]-gray[i-cols]-gray[i+cols]);
+      if (strength>28) grid[Math.floor(y*12/rows)*12+Math.floor(x*12/cols)] += Math.min(96,strength);
+    }
+  }
+  return grid;
+}
+
+export function detailPoints({original, crop}) {
+  const {width,height} = original.info;
+  if (Math.min(crop.width,crop.height)<48) return [];
+  const scores = detailGrid(original.data, width, height, crop);
+  const points = [];
+  for (const cell of Array.from(scores.keys()).sort((a,b)=>scores[b]-scores[a])) {
+    if (scores[cell]<900 || points.length>=4) break;
+    const u = (cell%12+.5)/12, v = (Math.floor(cell/12)+.5)/12;
+    if (points.some(p=>Math.hypot(p.u-u,p.v-v)<.2)) continue;
+    points.push({cell, strength:scores[cell], u, v, x:(crop.left+u*crop.width)/width, y:(crop.top+v*crop.height)/height});
+  }
+  return points;
+}
+
+export async function assessResult(image, edit, items, details = []) {
   const raw=await decode(image).ensureAlpha().raw().toBuffer({resolveWithObject:true});
   const {width,height}=raw.info;
   const {width:sourceWidth,height:sourceHeight,channels}=edit.original.info;
@@ -306,7 +345,12 @@ export async function assessResult(image, edit, items) {
   }
   if(outside || protectedChanges)throw Error('质检发现选区外或保护区被修改，已拦截这张终稿。');
   if(!changed)throw Error('质检发现成图没有变化，请核对修改要求。');
-  return {width,height,...(resized && {sourceWidth,sourceHeight}),changed,visible,
+  let landmarks;
+  if (details.length) {
+    const grid = detailGrid(raw.data,width,height,edit.whole ? {left:0,top:0,width,height} : edit.crop);
+    landmarks = details.map(({cell, strength, x, y}) => ({x, y, weaker:grid[cell]<strength*.38}));
+  }
+  return {width,height,...(resized && {sourceWidth,sourceHeight}),changed,visible,landmarks,
     outside:edit.whole?null:outside,protectedPixels,protectedChanges};
 }
 
