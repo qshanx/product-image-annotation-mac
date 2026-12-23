@@ -99,7 +99,7 @@ async function lastCopy(receipt, bytes) {
 export async function exportVector(name, bytes, format) {
   if (!['svg','pdf','eps'].includes(format)) throw Error('不支持该矢量格式。');
   const file = suggestedName(name).replace(/-修改图\.png$/, '-矢量.' + format);
-  return save(path.join(homedir(), 'Downloads', file), bytes, true, '.' + format);
+  return save(path.join(await downloads(), file), bytes, true, '.' + format);
 }
 
 async function save(file, bytes, numberDuplicates, extension = '.png') {

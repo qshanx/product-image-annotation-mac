@@ -2,7 +2,9 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const version = '0.4.37';
+  const version = '0.4.38';
+  const windowsKeys = /^Win/i.test(navigator.userAgentData?.platform || navigator.platform);
+  for (const id of ['primary','followSend']) $(id).setAttribute('aria-keyshortcuts', windowsKeys ? 'Control+Enter' : 'Meta+Enter');
   $('canvasVersion').textContent = 'v' + version;
   const embedded = window.parent !== window;
   const versionButton = $('canvasVersion');
@@ -222,7 +224,7 @@
   setupUpdate.onclick = async () => {
     if (setupUpdate.disabled || setupUpdate.hidden) return;
     setupUpdate.disabled = true;
-    const text = '请检查商品图标注的安装来源。仅在确认是此插件的本地安装后，按 https://github.com/qshanx/product-image-annotation-mac 的 README 接入官方自动更新。保留草稿、修图记录和其他插件，遇到不同来源先停止。核对来源、版本和启用状态并告诉我结果。';
+    const text = '请检查商品图标注的安装来源。仅在确认是此插件的本地安装后，按 https://github.com/qshanx/product-image-annotation-' + (windowsKeys ? 'windows' : 'mac') + ' 的 README 接入官方自动更新。保留草稿、修图记录和其他插件，遇到不同来源先停止。核对来源、版本和启用状态并告诉我结果。';
     setupResult.hidden = false;
     setupResult.textContent = '正在向当前对话发送请求…';
     try {
@@ -332,6 +334,7 @@
       return notice('请先缩短要求，原文已保留。',true);
     }
     field.value = next;
+    if (selected !== null) openNote(null);
     field.dispatchEvent(new Event('input',{bubbles:true}));
     field.focus({preventScroll:true});
     field.setSelectionRange(next.length,next.length);
@@ -428,12 +431,13 @@
     checkScope();
     const start = $('primary');
     const instruction = $('taskText').value.trim();
-    const missing = annotations.flatMap((item, index) => !isProtected(item) && !instruction && !item.text.trim() ? [index] : []);
+    const scene = scenePrefix.exec(instruction)?.[1];
+    const missing = annotations.flatMap((item, index) => !isProtected(item) && !item.text.trim() &&
+      (!instruction || (scene && !wholeImage(item))) ? [index] : []);
     const count = annotations.length;
     const edits = annotations.filter(item => !isProtected(item)).length;
-    const onlyProtection = count && !edits;
-    const scene = scenePrefix.exec(instruction)?.[1];
-    $('sceneStart').hidden = !!count || !!scene;
+    const onlyProtection = count && !edits && !scene;
+    $('sceneStart').hidden = !!scene;
     $('sceneStyle').hidden = !scene;
     $('sceneStart').disabled = $('sceneStyle').disabled = busy || composing;
     if (scene) {
@@ -441,15 +445,16 @@
       if ($('sceneStyle').selectedIndex < 0) $('sceneStyle').value = '自定义';
     }
     const customEmpty = instruction === '智能场景｜自定义';
-    const invalid = customEmpty || (scene && count > 0) || onlyProtection || (!instruction && (!count || missing.length > 0));
+    const invalid = customEmpty || onlyProtection || (!instruction && !count) || missing.length > 0;
+    $('taskLabel').textContent = scene ? '场景要求' : count ? '共用要求（选填）' : '整图要求';
     const whole = !count || annotations.some(wholeImage);
     start.hidden = !embedded || !$('reconnect').hidden || view !== 'editor';
-    $('sendLabel').textContent = busy ? '发送中…' : importing || pendingReferences ? '读取中…' : !connected ? '连接中…' : scene && !count ? '生成场景' : whole ? '整图发送'
+    $('sendLabel').textContent = busy ? '发送中…' : importing || pendingReferences ? '读取中…' : !connected ? '连接中…'
+      : customEmpty ? '请写场景' : scene ? missing.length ? '请填批注' : whole ? '生成场景' : '场景＋批注' : whole ? '整图发送'
       : edits > 1 && !invalid ? '发送 ' + edits + ' 处修改' : '发送';
     start.disabled = busy || importing > 0 || pendingReferences > 0 || !connected || invalid || composing || Boolean(gesture || adjustment || touchTransform || pan);
-    if (scene && count) $('sendLabel').textContent='请退出场景';
-    else if (customEmpty) $('sendLabel').textContent='请写场景';
-    start.title = customEmpty && !count ? '请在自定义下方描述想要的场景。' : scene && count ? '智能场景只用于整图，先在场景菜单中退出，或撤销选区。' : onlyProtection ? '请框出要修改的地方' : invalid ? '请先写修改要求' : '发送给 Codex（⌘ + Enter）';
+    start.title = customEmpty ? '请在自定义下方描述想要的场景。' : onlyProtection ? '请框出要修改的地方'
+      : invalid ? '请先写修改要求' : scene && !whole ? '一次发送场景和全部批注' : (windowsKeys ? '发送给 Codex（Ctrl + Enter）' : '发送给 Codex（⌘ + Enter）');
     $('exportTools').hidden = $('download').hidden = !embedded || view !== 'run' || record?.status !== 'complete';
     $('prompts').disabled = busy || isProtected(annotations[selected]);
     $('followPrompts').disabled = busy || transmitting;
@@ -543,9 +548,12 @@
     const bitmap = decoded || await createImageBitmap(file, {resizeWidth:surface.width, resizeHeight:surface.height, resizeQuality:'high'});
     try {
       const ctx = surface.getContext('2d');
-      ctx.drawImage(bitmap, 0, 0);
-      const encode = type => new Promise(resolve => surface.toBlob(resolve, type, .96));
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, 0, 0, surface.width, surface.height);
+      const encode = (type, quality=.96) => new Promise(resolve => surface.toBlob(resolve, type, quality));
       let blob = await encode('image/png');
+      // Try a full quality copy before reducing quality or dimensions.
+      if (!blob || blob.size > maxBytes) blob = await encode('image/webp', 1);
       if (!blob || blob.size > maxBytes) blob = await encode('image/webp');
       // Very noisy photos may still be larger than the per-image transport budget.
       // Redraw from the decoded bitmap, never from an already compressed result.
@@ -2169,7 +2177,8 @@
 
   function noteDescription(item) {
     if (isProtected(item)) return protectionLabel;
-    return item.text.trim() || ($('taskText').value.trim() ? '共用 · ' + $('taskText').value.trim() : '待填修改要求');
+    const instruction = $('taskText').value.trim();
+    return item.text.trim() || (instruction && (!scenePrefix.test(instruction) || wholeImage(item)) ? '共用 · ' + instruction : '待填修改要求');
   }
 
   $('returnNote').onclick = () => openNote(0, true);
@@ -2219,9 +2228,9 @@
     const slot = item ? $('noteSize') : $('canvasSize');
     if ($('sizeField').parentElement !== slot) slot.append($('sizeField'));
     $('sharedSummary').hidden = !item || !$('taskText').value.trim();
-    $('sharedSummary').textContent = '共用要求 · ' + $('taskText').value.trim();
+    const scene = scenePrefix.test($('taskText').value.trim());
+    $('sharedSummary').textContent = (scene ? '' : '共用要求 · ') + $('taskText').value.trim();
     $('taskPanel').hidden = Boolean(item);
-    $('taskLabel').textContent = annotations.length ? '共用要求（选填）' : '整图要求';
     $('taskText').placeholder = annotations.length ? '共用要求，应用到所有修改处' : '写下整图要求，或按 / 选提示词';
     $('noteInput').hidden = !item;
     $('sheet').toggleAttribute('data-protect', isProtected(item));
@@ -2239,7 +2248,7 @@
     $('doneNote').hidden = !item || (item.tool !== 'brush' && !$('sharedSummary').hidden);
     if (item) {
       $('noteLabel').textContent = wholeImage(item) ? '整图修改说明' : '区域 ' + (selected + 1) + ' 的修改说明';
-      $('noteText').value = isProtected(item) ? (annotations.every(isProtected) ? '已保护，请再框出要修改的地方' : protectionLabel) : item.text;
+      $('noteText').value = isProtected(item) ? (!scene && annotations.every(isProtected) ? '已保护，请再框出要修改的地方' : protectionLabel) : item.text;
       $('noteText').placeholder = annotations.length > 1 ? '第 ' + (selected + 1) + ' 处想怎么改？' : '这处想怎么改？';
     }
     paintHandles(item);
@@ -2563,7 +2572,7 @@
         $(field === $('followText') ? 'followPrompts' : 'prompts').click();
         return;
       }
-      if (event.key !== 'Enter' || !event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (event.key !== 'Enter' || (windowsKeys ? !event.ctrlKey || event.metaKey : !event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
       if (composing || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
@@ -2748,7 +2757,6 @@
     const image = follow ? { ...record, ...resultDimensions(record), url:recordImages.result, from:{id:record.id,asset:'result'} } : photo;
     const extras = follow ? recordImages.references : references;
     const instruction = follow ? '' : $('taskText').value.trim();
-    if (annotations.length && scenePrefix.test(instruction)) return notice('请先退出智能场景或撤销选区。',true);
     const items = follow ? record.annotations.flatMap((item, i) => isProtected(item) ? [item] :
       String(i) === $('followTarget').value ? [{...item,text:$('followText').value.trim()}] : [])
       : annotations.length ? annotations : [{ tool:'rectangle',points:[[0,0],[1,1]],text:'' }];
@@ -2814,16 +2822,19 @@
         notice('已核对原单，没有重复发送。');
         return;
       }
+      const joint = current.mode === 'scene-local';
       const text = [
         '请用 $product-image-annotation:product-image-workbench 执行商品图修改。标注单 ' + id + '。',
-        '调用 read_product_image_edit 读取本单要求和裁片。已有终稿就直接展示，否则用当前对话的内置 ImageGen 生成一张候选图。',
-        '先读单看底图和近景，按实物带 parts 再读同一单，拿到 inspectionId 和部件清单后再生成。只换环境且同角度不透明商品传 keepProduct=true。按顺序核对候选，finish_product_image_edit 传 inspectionId 和 partResults，放大复核终稿后只展示这份终稿。',
+        '调用 read_product_image_edit 读取本单要求和底图。已有终稿就直接展示，否则用当前对话的内置 ImageGen 生成一张候选图。',
+        joint ? '场景和批注一次生成。使用 referenced_image_paths 中的干净全图和全部参考图，按整图坐标落实每条要求，保护区原位保留，keepProduct=false。'
+          : '只换环境且同角度不透明商品传 keepProduct=true。',
+        '先读单看底图和近景，按实物带 parts 再读同一单，拿到 inspectionId 和部件清单后再生成。按顺序核对候选，finish_product_image_edit 传 inspectionId 和 partResults，放大复核终稿后只展示这份终稿。',
         '确认无法完成时，调用 set_product_image_edit_status 标记 failed 并给出具体原因。',
         ...(current.references?.length ? [
           '此单共 ' + current.references.length + ' 张参考图，按 read_product_image_edit 返回的 referenced_image_paths 原样传入同一次内置 ImageGen 调用，包含底图和每张参考图。无法全部传入请报错，勿省略。',
           ...current.references.map((ref, i) => '参考图 ' + (i + 1) + '：' + (ref.purpose || '按本单说明对照商品细节')),
         ] : []),
-        ...(current.instruction ? ['共用要求：' + current.instruction] : []),
+        ...(current.instruction ? [(joint ? '场景要求：' : '共用要求：') + current.instruction] : []),
         ...current.annotations.map((item, i) => (i + 1) + '. ' + (isProtected(item) ? protectionLabel : item.text.trim() || '按共用要求修改')),
       ].join('\n');
       const response = await request('ui/message', {
@@ -3370,7 +3381,7 @@
       lock.reason+'，保留模型回图。'):'')+(width!==record.width||height!==record.height?'原图 '+record.width+' × '+record.height+'，按成图尺寸对比。':'')+
       (q?.changed==null?'本单没有完整逐像素报告。':'变化 '+q.changed+' 像素。'+
       (q.outside===null?'':'选区外变化 '+q.outside+' 像素。')+(q.protectedPixels?'保护区变化 '+q.protectedChanges+' 像素。':''))+
-      (recordImages.result&&!full?'预览已适配，下载保留终稿尺寸。':'')+(weak?'原图有 '+weak+' 处边缘变弱，可能受位置或光线影响，请点「查看细节」核对。':'请复核文字、材质和颜色。')+
+      (recordImages.result&&!full?'画布为适屏预览。点「查看细节」读取原尺寸，下载保留完整 PNG。':'')+(weak?'原图有 '+weak+' 处边缘变弱，可能受位置或光线影响，请点「查看细节」核对。':'请复核文字、材质和颜色。')+
       (q?.review?' 图像核对 · '+q.review:'');
   }
 
@@ -3398,7 +3409,7 @@
     $('editAgain').textContent = record.status === 'failed' ? '恢复原批注' : '修改原批注';
     $('showResult').hidden = $('showComparison').hidden = record.status !== 'complete';
     $('editResult').hidden = record.status !== 'complete';
-    $('follow').hidden = !recordImages.result || record.status !== 'complete';
+    $('follow').hidden = !recordImages.result || record.status !== 'complete' || record.annotations.every(isProtected);
     $('refreshRun').hidden = record.status === 'complete';
     controls();
     if (record.status === 'complete') {
@@ -3415,7 +3426,7 @@
       const image = await recordPreview(id, 'result');
       if (recordImages !== images || view !== 'run') return;
       images.result = image;
-      $('follow').hidden = false;
+      $('follow').hidden = record.annotations.every(isProtected);
       controls();
       showAsset('result');
     } catch (error) {
@@ -3488,8 +3499,28 @@
     drawRecord();
   }
 
-  // Inspect the actual preview pixels. Touch scrolls natively, mouse drag
-  // only pans while pressed. Never fetch or regenerate another image here.
+  // Large results use a light overview. Only the detail dialog needs the
+  // lossless file. Keep at most this order's two images until it closes.
+  const detailAssets = new Map();
+  async function fullAsset(id, asset, key) {
+    const cacheKey = id + '/' + asset;
+    if (detailAssets.has(cacheKey)) return detailAssets.get(cacheKey);
+    const pieces = [];
+    let offset = 0, total;
+    do {
+      const r = (await callTool('get_product_image_edit_asset', {id, asset, mode:'detail', offset})).structuredContent;
+      if (key !== inspection || record?.id !== id) return;
+      if (!Number.isSafeInteger(r?.size) || r.size > 72 * 1024 * 1024 || (total && r.size !== total) ||
+          r.offset !== offset || !r.data || !Number.isSafeInteger(r.next) || r.next <= offset || r.next > r.size)
+        throw Error('原尺寸文件读取不完整');
+      total = r.size;
+      pieces.push(r.data);
+      offset = r.next;
+    } while (offset < total);
+    const url='data:image/png;base64,'+pieces.join('');
+    detailAssets.set(cacheKey, url);
+    return url;
+  }
   const detail=$('detailViewer'),scrollArea=$('detailScroll');
   let dragDetail, detailScale=1, focusIndex=-1, inspection=0;
   function aimAt(x,y) {
@@ -3503,12 +3534,24 @@
     const img=$('detailPhoto'), key=++inspection;
     const x=(scrollArea.scrollLeft+scrollArea.clientWidth/2-img.offsetLeft)/(img.offsetWidth||1);
     const y=(scrollArea.scrollTop+scrollArea.clientHeight/2-img.offsetTop)/(img.offsetHeight||1);
-    img.src=url;
+    const label=source?'原图':'终稿',id=record.id;
+    const active=()=>key===inspection && view==='run' && record?.id===id;
+    let actual=url;
+    if(!url.startsWith('data:image/png;')){
+      $('detailHeading').textContent='正在读取原尺寸'+label+'…';
+      if(!detail.open)detail.showModal();
+      try { actual=await fullAsset(id,source?'source':'result',key); }
+      catch { actual=url; }
+    }
+    if(!active() || !actual)return;
+    img.src=actual;
     try { await img.decode(); }
-    catch { if(key===inspection)notice('无法打开细节，请重新打开本单。',true); return; }
-    if(key!==inspection || view!=='run' || url!==(source?recordImages.source:recordImages.result))return;
-    const label=source?'原图':'终稿';
-    $('detailHeading').textContent=label+(url.startsWith('data:image/png;')?'':'预览')+' · '+img.naturalWidth+' × '+img.naturalHeight;
+    catch {
+      if(active()){ if(detail.open)detail.close(); notice('无法打开细节，请重新打开本单。',true); }
+      return;
+    }
+    if(!active())return;
+    $('detailHeading').textContent=label+(actual.startsWith('data:image/png;')?'':'预览（原尺寸未载入）')+' · '+img.naturalWidth+' × '+img.naturalHeight;
     $('detailSwap').textContent=source?'看终稿':'看原图';
     $('detailSwap').dataset.source=String(source);
     $('detailSwap').hidden=!recordImages.source;
@@ -3546,7 +3589,7 @@
   }
   $('detailNext').onclick=()=>focusDetail(focusIndex+1);
   $('detailClose').onclick=()=>detail.close();
-  detail.onclose=()=>{inspection++;dragDetail=null;$('detailPhoto').removeAttribute('src');};
+  detail.onclose=()=>{inspection++;detailAssets.clear();dragDetail=null;$('detailPhoto').removeAttribute('src');};
   scrollArea.onpointerdown=e=>{
     if(e.pointerType!=='mouse'||e.button!==0)return;
     dragDetail={id:e.pointerId,x:e.clientX+scrollArea.scrollLeft,y:e.clientY+scrollArea.scrollTop};
@@ -3587,7 +3630,7 @@
     $('previous').hidden = !next.previousId;
     resetFollow(next);
     $('runInstruction').hidden = !next.instruction;
-    $('runInstruction').textContent = (next.annotations.some(wholeImage) ? '整图要求：' : '共用要求：') + (next.instruction || '');
+    $('runInstruction').textContent = (scenePrefix.test(next.instruction) ? '场景要求：' : next.annotations.some(wholeImage) ? '整图要求：' : '共用要求：') + (next.instruction || '');
     $('runNotes').replaceChildren(...next.annotations.map(({ text, role }, index) => {
       const item = document.createElement('li');
       const button = document.createElement('button');
@@ -3722,7 +3765,7 @@
       range.selectNodeContents($('runId'));
       getSelection().removeAllRanges();
       getSelection().addRange(range);
-      $('copyId').textContent = '已选中，按 ⌘C';
+      $('copyId').textContent = windowsKeys ? '已选中，按 Ctrl+C' : '已选中，按 ⌘C';
     }
   };
   $('editAgain').onclick = () => keepEditing(false);
