@@ -80,7 +80,7 @@ function excludeProtected(alpha, width, height, items) {
   }
 }
 
-export async function prepareLocalEdit(reference, mask, items = []) {
+export async function prepareLocalEdit(reference, mask, items = [], mode) {
   let original, maskRaster;
   try {
     [original, maskRaster] = await Promise.all([
@@ -92,8 +92,11 @@ export async function prepareLocalEdit(reference, mask, items = []) {
   }
   const { width, height } = original.info;
   const protectedArea = items.some(item => item.role === 'protect');
-  if (protectedArea && (!mask || items.every(item => item.role === 'protect'))) throw new Error('请先框选需要修改的区域，保护框不会发起整图修改。');
-  if (!mask) return { original, crop: { left: 0, top: 0, width, height }, whole: true };
+  const joint = mode === 'scene-local';
+  const protectOnly = protectedArea && items.every(item => item.role === 'protect');
+  if (protectedArea && (!mask || (!joint && protectOnly))) throw new Error('请先框选需要修改的区域，保护框不会发起整图修改。');
+  const full = { original, crop: { left: 0, top: 0, width, height }, whole: true };
+  if (!mask) return full;
   if (width !== maskRaster.info.width || height !== maskRaster.info.height) {
     throw new Error('选区和图片尺寸不一致，请重新框选。');
   }
@@ -101,6 +104,20 @@ export async function prepareLocalEdit(reference, mask, items = []) {
   const alpha = Buffer.alloc(width * height);
   const stride = maskRaster.info.channels;
   for (let i = 0; i < alpha.length; i++) alpha[i] = maskRaster.data[i * stride + stride - 1];
+  if (joint) {
+    // Annotations locate the requested edits. Only explicit protection limits the scene.
+    if (protectedArea) {
+      full.unlocked = Buffer.alloc(width * height, 255);
+      excludeProtected(full.unlocked, width, height, items);
+      if (!full.unlocked.includes(255)) throw Error('保护范围已覆盖整图，请缩小保护框。');
+      for (let i = 0; i < alpha.length; i++) if (!full.unlocked[i]) alpha[i] = 0;
+    }
+    if (!protectOnly) {
+      if (!alpha.some(value => value)) throw Error('修改范围为空或已全部被保护，请调整选区。');
+      full.annotationAlpha = alpha;
+    }
+    return full;
+  }
   if (protectedArea) excludeProtected(alpha, width, height, items);
   const bounds = { left: width, top: height, right: -1, bottom: -1 };
   for (let y = 0; y < height; y++) {
@@ -296,7 +313,8 @@ function detailGrid(data, width, height, crop) {
 
 // Anchor the first checks inside the effective selection. Reserve an edge
 // check for single edits and keep the original contrast checks as context.
-function editAnchors({original, crop, alpha}, items) {
+function editAnchors({original, crop, alpha, annotationAlpha}, items) {
+  alpha ??= annotationAlpha;
   if (!alpha) return [];
   const {width,height}=original.info;
   const cells=new Map();
@@ -431,7 +449,7 @@ function hasColorChange(base, pixels, alpha, crop, width) {
   return changed >= 8 && changed >= selected / 10;
 }
 
-export async function applyLocalEdit(candidate, { original, alpha, crop, whole, squareOutput, smart, isolateColor }, printBase) {
+export async function applyLocalEdit(candidate, { original, alpha, crop, whole, unlocked, squareOutput, smart, isolateColor }, printBase) {
   const image = decode(candidate).autoOrient().toColourspace('srgb').ensureAlpha();
   const { width, height } = original.info;
   const dimensions = await image.metadata();
@@ -443,6 +461,16 @@ export async function applyLocalEdit(candidate, { original, alpha, crop, whole, 
   const aspect = (candidateSize.width * crop.height) / (candidateSize.height * crop.width);
   if (aspect < 0.82 || aspect > 1.22) {
     throw new Error('候选图比例与选区不匹配，无法对齐。请调整选区后重试。');
+  }
+  if (unlocked) {
+    if (Math.abs(aspect - 1) > .01) throw Error('场景图与原图比例不同，无法精确保留保护区。');
+    const pixels = await image.resize(width, height, { fit: 'fill' }).raw().toBuffer();
+    for (let i = 0; i < unlocked.length; i++) {
+      if (unlocked[i]) continue;
+      const k = 4 * i;
+      for (let c = k; c < k + 4; c++) pixels[c] = original.data[c];
+    }
+    return sharp(pixels, { raw: { width, height, channels: 4 } }).png().toBuffer();
   }
   if (whole) return image.png().toBuffer();
   const pixels = await image.resize(crop.width, crop.height, { fit: 'fill' }).raw().toBuffer();

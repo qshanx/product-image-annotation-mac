@@ -44,6 +44,15 @@ async function codexPath() {
   for (const candidate of candidates) {
     if (path.isAbsolute(candidate) && (await stat(candidate).catch(() => null))?.isFile()) return candidate;
   }
+  if (windows && process.env.SystemRoot) {
+    const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const { stdout } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+      "Get-AppxPackage -Name 'OpenAI.Codex' | ForEach-Object { Join-Path $_.InstallLocation 'app\\resources\\codex.exe' }",
+    ], { cwd: home, windowsHide: true, timeout: 10000 });
+    for (const file of stdout.trim().split(/\r?\n/)) {
+      if (path.isAbsolute(file) && (await stat(file).catch(() => null))?.isFile()) return file;
+    }
+  }
   throw Error('Codex CLI unavailable');
 }
 
@@ -115,15 +124,35 @@ export function updateStatus() { return status; }
 const serviceFiles = ['mcp.json', 'backend.mjs', 'auto-update.mjs', 'local-edit.mjs', 'product-detail.mjs', 'prompts.mjs', 'export.mjs', 'vector.mjs'];
 const service = await Promise.all(serviceFiles.map(file => readFile(path.join(folder, file))));
 
+async function systemGit() {
+  if (!windows) return '/usr/bin/git';
+  const local = process.env.LOCALAPPDATA;
+  const candidates = [
+    local && path.join(local, 'ProductImageAnnotation', 'tools', 'MinGit-2.56.1.2', 'cmd'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Git', 'cmd'),
+    local && path.join(local, 'Programs', 'Git', 'cmd'),
+    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Git', 'cmd'),
+  ];
+  for (const dir of candidates) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, 'git.exe');
+    if ((await stat(file).catch(() => null))?.isFile()) return file;
+  }
+  throw Error('找不到 Git，请检查 Codex 更新源');
+}
+
 async function trustedReader(plugin) {
   const source = plugin.marketplaceSource;
   const root = plugin.source?.path;
   if (source?.sourceType !== 'git' || source.source?.replace(/\/$/, '').replace(/\.git$/, '') !== expected ||
       (source.ref && source.ref !== 'main') || !root || !path.isAbsolute(root) ||
       path.basename(root) !== name || path.basename(path.dirname(root)) !== 'plugins') throw Error('非正式更新源');
-  const git = async (...args) => (await run('/usr/bin/git', args, {
+  const executable = await systemGit();
+  const env = windows ? { SystemRoot: process.env.SystemRoot, PATH: path.dirname(executable) } : { PATH: '/usr/bin:/bin' };
+  const git = async (...args) => (await run(executable, args, {
+    windowsHide: true,
     cwd: path.resolve(root, '../..'), timeout: 5000, encoding: 'buffer', maxBuffer: 1024 * 1024,
-    env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+    env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
   })).stdout;
   const head = (await git('rev-parse', 'HEAD')).toString().trim();
   if ((await git('symbolic-ref', 'HEAD')).toString().trim() !== 'refs/heads/main' ||
@@ -133,14 +162,18 @@ async function trustedReader(plugin) {
 }
 
 export async function installedCanvas(target, current) {
-  if (windows || path.dirname(folder) !== cache || !/^\d+\.\d+\.\d+$/.test(target) ||
+  if (path.relative(cache, path.dirname(folder)) || !/^\d+\.\d+\.\d+$/.test(target) ||
       target.localeCompare(current, 'en', { numeric: true }) <= 0) throw Error('不可切换到指定版本');
   const { plugin } = await installedPlugin();
   if (!plugin?.installed || !plugin.enabled || plugin.version !== target) throw Error('安装尚未完成');
   const trusted = await trustedReader(plugin);
   const contents = await Promise.all([...serviceFiles, 'plugin.json', '画布预览.html', 'annotation.js'].map(async file => {
     const bytes = await readFile(path.join(cache, target, file));
-    if (!bytes.equals(await trusted(file))) throw Error('更新文件校验失败');
+    const original = await trusted(file);
+    // Git for Windows can check out LF blobs as CRLF. Only accept the exact
+    // bytes from Git or their deterministic checkout representation.
+    if (!bytes.equals(original) && !(windows && bytes.equals(Buffer.from(original.toString('utf8').replace(/\r?\n/g, '\r\n')))))
+      throw Error('更新文件校验失败');
     return bytes;
   }));
   const [manifest, template, script] = contents.slice(service.length).map(bytes => bytes.toString('utf8'));
