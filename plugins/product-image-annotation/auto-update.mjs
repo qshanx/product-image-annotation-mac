@@ -112,7 +112,7 @@ export function updateStatus() { return status; }
 
 // Capture the service contract at startup. Codex can retire the old directory
 // before the user finishes editing. No new backend module is imported here.
-const serviceFiles = ['mcp.json', 'backend.mjs', 'auto-update.mjs', 'local-edit.mjs', 'prompts.mjs', 'export.mjs', 'vector.mjs'];
+const serviceFiles = ['mcp.json', 'backend.mjs', 'auto-update.mjs', 'local-edit.mjs', 'product-detail.mjs', 'prompts.mjs', 'export.mjs', 'vector.mjs'];
 const service = await Promise.all(serviceFiles.map(file => readFile(path.join(folder, file))));
 
 async function trustedReader(plugin) {
